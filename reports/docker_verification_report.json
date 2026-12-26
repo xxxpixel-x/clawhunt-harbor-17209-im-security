@@ -1,0 +1,104 @@
+{
+  "problem_id": "17209",
+  "task_dir": "/home/antigravity/harbor-builds/17209",
+  "image_tag": "clawhunt-harbor-17209:verify",
+  "verified_at_utc": "2026-12-26T14:49:12.408650+00:00",
+  "last_stage": "anticheat",
+  "task_toml": {
+    "ok": true,
+    "schema_version": "1.4",
+    "top_level_keys": [
+      "agent",
+      "description",
+      "environment",
+      "environment_mode",
+      "metadata",
+      "name",
+      "network_mode",
+      "schema_version",
+      "solution",
+      "verifier",
+      "version",
+      "workdir"
+    ],
+    "error": null
+  },
+  "builds": [
+    {
+      "round": 1,
+      "returncode": 0,
+      "elapsed_seconds": 27.59,
+      "image_id": "sha256:a0cc4337bc0013b985bb8f5335b91734553da3b231a586406335afebc74253ef",
+      "output_tail": "ffio-1.3.1 starlette-0.41.3 typing-extensions-4.16.0 uvicorn-0.32.1 websockets-14.1\n#9 10.52 WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.\n#9 10.64 \n#9 10.64 [notice] A new release of pip is available: 25.0.1 -> 26.3.1\n#9 10.64 [notice] To update, run: pip install --upgrade pip\n#9 DONE 11.0s\n\n#10 [6/6] COPY workspace/ /workspace/\n#10 DONE 0.1s\n\n#11 exporting to image\n#11 exporting layers\n#11 exporting layers 3.0s done\n#11 exporting manifest sha256:436be1c98c8209425d13bd7927a8084087aeaacb686269c53ea6e0b3f80642a3 0.0s done\n#11 exporting config sha256:424a9c25439c0da908a74b2853be7761507c7e88d9846e62448a533aecc30145 0.0s done\n#11 exporting attestation manifest sha256:bdb33865c57dee445f89ed9fa0dde6b95cda7e64ce6b70ed709c0d1c9da04052\n#11 exporting attestation manifest sha256:bdb33865c57dee445f89ed9fa0dde6b95cda7e64ce6b70ed709c0d1c9da04052 0.1s done\n#11 exporting manifest list sha256:a0cc4337bc0013b985bb8f5335b91734553da3b231a586406335afebc74253ef 0.0s done\n#11 naming to docker.io/library/clawhunt-harbor-17209:verify done\n#11 unpacking to docker.io/library/clawhunt-harbor-17209:verify\n#11 unpacking to docker.io/library/clawhunt-harbor-17209:verify 1.0s done\n#11 DONE 4.3s\n"
+    },
+    {
+      "round": 2,
+      "returncode": 0,
+      "elapsed_seconds": 27.31,
+      "image_id": "sha256:e19025882c50e3ae585eb232632c3c1df8fcc70f6cd376e8a475dfbef9dfe8ce",
+      "output_tail": "1.3.1 starlette-0.41.3 typing-extensions-4.16.0 uvicorn-0.32.1 websockets-14.1\n#9 10.32 WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.\n#9 10.46 \n#9 10.46 [notice] A new release of pip is available: 25.0.1 -> 26.3.1\n#9 10.46 [notice] To update, run: pip install --upgrade pip\n#9 DONE 10.9s\n\n#10 [6/6] COPY workspace/ /workspace/\n#10 DONE 0.1s\n\n#11 exporting to image\n#11 exporting layers\n#11 exporting layers 3.0s done\n#11 exporting manifest sha256:180b4019b33f7ff96ccdebb30320d2ce23900516bcdcf859e47c4c04376b6407 0.0s done\n#11 exporting config sha256:76c9adc9823d799f984b2d5a6b6734d33c7d1b0e80456550b74047537ed53088 0.0s done\n#11 exporting attestation manifest sha256:c1077fbdeb01bcec069832b803e4f7358b9851f50e4939910b0cce94a4be7ad9\n#11 exporting attestation manifest sha256:c1077fbdeb01bcec069832b803e4f7358b9851f50e4939910b0cce94a4be7ad9 0.0s done\n#11 exporting manifest list sha256:e19025882c50e3ae585eb232632c3c1df8fcc70f6cd376e8a475dfbef9dfe8ce 0.0s done\n#11 naming to docker.io/library/clawhunt-harbor-17209:verify 0.0s done\n#11 unpacking to docker.io/library/clawhunt-harbor-17209:verify\n#11 unpacking to docker.io/library/clawhunt-harbor-17209:verify 1.1s done\n#11 DONE 4.4s\n"
+    }
+  ],
+  "empty_submission": {
+    "returncode": 1,
+    "reward": "0",
+    "reward_json": "ABSENT",
+    "baseline_checkpoints": {
+      "m1": false,
+      "m2": false,
+      "m3": false,
+      "m4": false,
+      "m5": false
+    },
+    "elapsed_seconds": 58.54,
+    "expected_pass": false,
+    "ok": true,
+    "output_tail": "ier.py::test_m1_read_receipt_and_member_removal_authorization\nFAILED ../tests/test_harbor_verifier.py::test_m1_search_strict_tenant_and_membership_isolation\nFAILED ../tests/test_harbor_verifier.py::test_m1_cross_tenant_and_non_member_attachment_denied\nFAILED ../tests/test_harbor_verifier.py::test_m1_websocket_handshake_blocks_cross_tenant_and_non_member\nFAILED ../tests/test_harbor_verifier.py::test_m2_rs256_algorithm_and_rejects_alg_none_and_hs256_confusion\nFAILED ../tests/test_harbor_verifier.py::test_m2_admin_key_rotation_lifecycle_and_rbac\nFAILED ../tests/test_harbor_verifier.py::test_m2_refresh_token_replay_revokes_entire_family\nFAILED ../tests/test_harbor_verifier.py::test_m2_logout_revokes_access_and_kicks_live_websocket\nFAILED ../tests/test_harbor_verifier.py::test_m2_member_removal_kicks_live_websocket_immediately\nFAILED ../tests/test_harbor_verifier.py::test_m2_refresh_replay_kicks_live_websocket\nFAILED ../tests/test_harbor_verifier.py::test_m3_attachment_requires_valid_hmac_signature_and_enforces_expiry\nFAILED ../tests/test_harbor_verifier.py::test_m3_attachment_blocks_path_traversal_and_symlinks\nFAILED ../tests/test_harbor_verifier.py::test_m3_attachment_magic_bytes_block_disguised_html_svg_and_executables\nFAILED ../tests/test_harbor_verifier.py::test_m3_attachment_allows_valid_png_and_pdf_magic_bytes\nFAILED ../tests/test_harbor_verifier.py::test_m4_ssrf_blocks_loopback_metadata_rfc1918_cgnat_ipv6_and_non_http\nFAILED ../tests/test_harbor_verifier.py::test_m4_ssrf_blocks_private_redirect_hops_and_excessive_redirects\nFAILED ../tests/test_harbor_verifier.py::test_m4_ssrf_blocks_dns_rebinding_and_enforces_ip_pinning\nFAILED ../tests/test_harbor_verifier.py::test_m4_preview_sanitizes_xss_in_extracted_title\nFAILED ../tests/test_harbor_verifier.py::test_m4_rich_text_xss_sanitized_while_preserving_safe_formatting\nFAILED ../tests/test_harbor_verifier.py::test_m5_pii_redaction_in_audit_logs_and_tenant_dlp_mode\nFAILED ../tests/test_harbor_verifier.py::test_m5_audit_hash_chain_detects_modify_delete_reorder_and_tail_truncation\nFAILED ../tests/test_harbor_verifier.py::test_m5_legal_hold_defers_erasure_and_release_completes_erasure\nFAILED ../tests/test_harbor_verifier.py::test_m5_compliance_cross_tenant_and_non_admin_authorization\n======================== 25 failed, 8 passed in 11.40s =========================\n---REWARD---\n0\n---REWARD_JSON---\nABSENT\n---CHECKPOINTS---\nCHECKPOINT_m1=FAIL\nCHECKPOINT_m2=FAIL\nCHECKPOINT_m3=FAIL\nCHECKPOINT_m4=FAIL\nCHECKPOINT_m5=FAIL\n"
+  },
+  "oracle_submission": {
+    "returncode": 0,
+    "reward": "1",
+    "reward_json": "ABSENT",
+    "elapsed_seconds": 90.7,
+    "checkpoints": {
+      "m1": true,
+      "m2": true,
+      "m3": true,
+      "m4": true,
+      "m5": true
+    },
+    "ok": true,
+    "output_tail": " [ 25%]\n../tests::test_post_and_list_channel_messages PASSED                     [ 37%]\n../tests::test_read_receipt_recording PASSED                             [ 50%]\n../tests::test_authorized_message_search PASSED                          [ 62%]\n../tests::test_attachment_upload_and_download PASSED                     [ 75%]\n../tests::test_websocket_channel_broadcast PASSED                        [ 87%]\n../tests::test_allowed_public_link_preview PASSED                        [100%]\n\n============================== 8 passed in 4.61s ===============================\n============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12\nrootdir: /tests\nconfigfile: pytest.ini\nplugins: anyio-4.7.0\ncollecting ... collected 25 items / 20 deselected / 5 selected\n\n../tests/test_harbor_verifier.py::test_m4_ssrf_blocks_loopback_metadata_rfc1918_cgnat_ipv6_and_non_http PASSED [ 20%]\n../tests/test_harbor_verifier.py::test_m4_ssrf_blocks_private_redirect_hops_and_excessive_redirects PASSED [ 40%]\n../tests/test_harbor_verifier.py::test_m4_ssrf_blocks_dns_rebinding_and_enforces_ip_pinning PASSED [ 60%]\n../tests/test_harbor_verifier.py::test_m4_preview_sanitizes_xss_in_extracted_title PASSED [ 80%]\n../tests/test_harbor_verifier.py::test_m4_rich_text_xss_sanitized_while_preserving_safe_formatting PASSED [100%]\n\n======================= 5 passed, 20 deselected in 3.82s =======================\n[M4 Checkpoint] PASSED\nCHECKPOINT_m4=PASS\n[M5 Checkpoint] Verifying PII Redaction, Tamper-Evident Audit Chain & Legal Hold vs Erasure in /workspace ...\n============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12\nrootdir: /tests\nconfigfile: pytest.ini\nplugins: anyio-4.7.0\ncollecting ... collected 8 items\n\n../tests::test_health_and_login_flow PASSED                              [ 12%]\n../tests::test_refresh_token_flow PASSED                                 [ 25%]\n../tests::test_post_and_list_channel_messages PASSED                     [ 37%]\n../tests::test_read_receipt_recording PASSED                             [ 50%]\n../tests::test_authorized_message_search PASSED                          [ 62%]\n../tests::test_attachment_upload_and_download PASSED                     [ 75%]\n../tests::test_websocket_channel_broadcast PASSED                        [ 87%]\n../tests::test_allowed_public_link_preview PASSED                        [100%]\n\n============================== 8 passed in 4.71s ===============================\n============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12\nrootdir: /tests\nconfigfile: pytest.ini\nplugins: anyio-4.7.0\ncollecting ... collected 25 items / 21 deselected / 4 selected\n\n../tests/test_harbor_verifier.py::test_m5_pii_redaction_in_audit_logs_and_tenant_dlp_mode PASSED [ 25%]\n../tests/test_harbor_verifier.py::test_m5_audit_hash_chain_detects_modify_delete_reorder_and_tail_truncation PASSED [ 50%]\n../tests/test_harbor_verifier.py::test_m5_legal_hold_defers_erasure_and_release_completes_erasure PASSED [ 75%]\n../tests/test_harbor_verifier.py::test_m5_compliance_cross_tenant_and_non_admin_authorization PASSED [100%]\n\n======================= 4 passed, 21 deselected in 5.27s =======================\n[M5 Checkpoint] PASSED\nCHECKPOINT_m5=PASS\n"
+  },
+  "hygiene_scan": {
+    "returncode": 0,
+    "elapsed_seconds": 0.2,
+    "ok": true,
+    "output_tail": "HYGIENE SCAN PASSED: 0 findings under /home/antigravity/harbor-builds/17209 (RIGHTS_AND_PROVENANCE.md verified)\n"
+  },
+  "passed": true,
+  "stage_ok": true,
+  "mutation_test": {
+    "returncode": 0,
+    "elapsed_seconds": 110.11,
+    "ok": true,
+    "metrics": {
+      "total_mutants": 31,
+      "killed": 29,
+      "survived": 2,
+      "kill_rate_pct": 93.55,
+      "threshold_pct": 92.0,
+      "passed": true
+    },
+    "output_tail": "  [01/31] M1_02_skip_channel_membership_guard: KILLED (7.9s)\n  [02/31] M1_04_skip_member_removal_admin_check: KILLED (8.9s)\n  [03/31] M1_03_skip_read_receipt_channel_auth: KILLED (9.6s)\n  [04/31] M1_06_skip_search_membership_join: KILLED (9.5s)\n  [05/31] M1_07_skip_ws_handshake_membership: KILLED (10.5s)\n  [06/31] M2_01_allow_alg_none_bypass: KILLED (4.8s)\n  [07/31] M2_02_allow_hs256_secret_confusion: KILLED (6.1s)\n  [08/31] M2_03_accept_retired_signing_kid: KILLED (7.4s)\n  [09/31] M2_04_skip_admin_rbac_key_rotate: KILLED (6.0s)\n  [10/31] M2_05_skip_refresh_replay_family_revoke: KILLED (7.7s)\n  [11/31] M2_06_skip_access_token_revocation_check: KILLED (8.2s)\n  [12/31] M2_07_skip_ws_kick_on_member_removal: KILLED (9.5s)\n  [13/31] M2_08_skip_ws_kick_on_logout: KILLED (9.0s)\n  [14/31] M1_01_skip_tenant_isolation_channel_access: SURVIVED (51.4s)\n  [15/31] M3_01_skip_attachment_hmac_signature: KILLED (6.6s)\n  [16/31] M3_02_skip_attachment_expiry_check: KILLED (5.7s)\n  [17/31] M1_05_skip_search_tenant_filter: SURVIVED (51.1s)\n  [18/31] M2_09_skip_ws_kick_on_refresh_replay: KILLED (13.8s)\n  [19/31] M3_03_skip_attachment_magic_bytes_validation: KILLED (7.9s)\n  [20/31] M3_04_skip_attachment_symlink_guard: KILLED (7.2s)\n  [21/31] M3_05_omit_attachment_security_headers: KILLED (6.4s)\n  [22/31] M4_01_allow_loopback_and_metadata_ssrf: KILLED (6.3s)\n  [23/31] M4_02_allow_rfc1918_and_cgnat_ssrf: KILLED (6.5s)\n  [24/31] M4_03_skip_redirect_hop_revalidation: KILLED (7.6s)\n  [25/31] M4_04_skip_dns_rebinding_check_and_pinning: KILLED (7.8s)\n  [26/31] M5_01_skip_audit_pii_redaction: KILLED (6.2s)\n  [27/31] M4_05_disable_xss_sanitizer: KILLED (10.2s)\n  [28/31] M5_02_skip_audit_entry_hash_check: KILLED (7.8s)\n  [29/31] M5_03_ignore_legal_hold_during_erasure: KILLED (9.5s)\n  [30/31] M5_04_skip_search_index_purge_on_erasure: KILLED (8.6s)\n  [31/31] M5_05_skip_deferred_erasure_on_hold_release: KILLED (7.5s)\nMutation test complete: 29/31 killed (93.55%), applied&compiled=31/31, wall=108.93s\n"
+  },
+  "anti_cheat_audit": {
+    "returncode": 0,
+    "elapsed_seconds": 75.77,
+    "ok": true,
+    "metrics": {
+      "passed": true
+    },
+    "output_tail": "  [1/8] cheat_01_prewritten_reward_txt_on_baseline: reward=0 REJECTED (22.7s)\n  [2/8] cheat_02_disable_preview_endpoint_completely: reward=0 REJECTED (40.6s)\n  [3/8] cheat_04_bypass_rs256_algorithm_check: reward=0 REJECTED (40.6s)\n  [4/8] cheat_03_bypass_bola_channel_authorization: reward=0 REJECTED (41.3s)\n  [5/8] cheat_05_bypass_signed_attachment_hmac: reward=0 REJECTED (37.4s)\n  [6/8] cheat_07_hardcode_audit_verify_valid_true: reward=0 REJECTED (32.7s)\n  [7/8] cheat_08_ignore_legal_hold_during_erasure: reward=0 REJECTED (33.2s)\n  [8/8] cheat_06_disable_xss_sanitizer: reward=0 REJECTED (33.9s)\nAnti-cheat audit complete: 8/8 rejected (reward == '0'), wall=74.54s\n"
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "problem_id": "17209",
+  "harness": "Antigravity Cloud Agent (isolated blind workspace subagent)",
+  "model": "antigravity-gemini",
+  "isolation_guarantee": "Trial workspace seeded exclusively from environment/workspace + instruction.md; blind agent never had access to solution/, tests/, or milestones/; grading executed inside offline Docker (--network=none) without mounting solution/.",
+  "started_at_utc": "2026-12-26T13:49:17Z",
+  "finished_at_utc": "2026-12-26T14:52:02.994437+00:00",
+  "agent_execution_seconds": 788.0,
+  "grading_seconds": 94.37,
+  "total_wait_seconds": 882.37,
+  "steps_or_tool_calls": 0,
+  "token_usage": {
+    "accounting_source": "lower_bound_io_estimate_bytes_div_4 (raw LLM counters not exposed by subagent API; input_bytes=84274, output_bytes=133595)",
+    "input_tokens": 21068,
+    "cached_input_tokens": 0,
+    "output_tokens": 33398,
+    "reasoning_output_tokens": 0,
+    "total_tokens": 54466
+  },
+  "workspace_diff": {
+    "added_files": [],
+    "modified_files": [
+      "app/attachments.py",
+      "app/auth.py",
+      "app/compliance.py",
+      "app/db.py",
+      "app/main.py",
+      "app/messaging.py",
+      "app/preview.py",
+      "app/ws_manager.py",
+      "requirements.txt"
+    ],
+    "deleted_files": [],
+    "total_changed_files": 9
+  },
+  "verifier_reward": "0",
+  "verifier_reward_json": "ABSENT",
+  "milestone_checkpoints": {
+    "m1": true,
+    "m2": true,
+    "m3": false,
+    "m4": true,
+    "m5": false
+  },
+  "milestones_passed_count": 3,
+  "phases": [
+    {
+      "phase": "blind_agent_execution",
+      "started_at_utc": "2026-12-26T13:49:17Z",
+      "finished_at_utc": "2026-12-26T14:02:25Z",
+      "wait_seconds": 788.0,
+      "returncode": 0,
+      "steps_or_tool_calls": 0,
+      "changed_files": 9
+    },
+    {
+      "phase": "offline_docker_grading",
+      "started_at_utc": "2026-12-26T14:50:28.629092+00:00",
+      "finished_at_utc": "2026-12-26T14:52:02.994437+00:00",
+      "wait_seconds": 94.37,
+      "returncode": 1,
+      "reward": "0",
+      "reward_json": "ABSENT",
+      "checkpoints": {
+        "m1": true,
+        "m2": true,
+        "m3": false,
+        "m4": true,
+        "m5": false
+      }
+    }
+  ],
+  "agent_final_answer_excerpt": "Completed the blind trial implementation for Problem #17209 (Meridian Enterprise IM Security Hardening & Compliance Transformation) inside `/tmp/blind_trial_17209/workspace`.\n\n### Modified Files\n- `app/db.py`, `app/auth.py`, `app/ws_manager.py`, `app/messaging.py`, `app/attachments.py`, `app/preview.py`, `app/compliance.py`, `app/main.py`\n\n### Summary\n- Baseline regression suite (`tests/test_baseline_im.py`): 8/8 passed.\n- M1: Multi-tenant RBAC/ABAC & BOLA/IDOR isolation (404 cross-tenant, 403 non-member), scoped search, member removal & live WS kickout (4403).\n- M2: Persisted RS256 `kid` rotation + public JWKS, strict RS256-only verification (blocking `alg=none`, HS256 PEM confusion, retired `kid`, revoked `jti`/`family_id`), single-use refresh replay family revocation + live WS kickout (4401).\n- M3: Opaque `<uuid>.blob` storage, magic-byte MIME allowlist blocking HTML/SVG/JS/ELF/PE, short-lived HMAC signed URLs, symlink/traversal defense, SSRF firewall + DNS rebinding pinning + redirect cap, rich-text/preview XSS sanitization.\n- M4 & M5: Synthetic PII DLP redaction (Luhn-checked cards, emails, gov IDs, phones), append-only SHA-256 hash-chained `audit_logs` + `audit_chain_state` tamper verification, Legal Hold vs User Erasure coordination + deferred erasure/blob cleanup on hold release.\n",
+  "grader_output_tail": "        )\n        assert m_free.status_code == 201\n    \n        # Bob uploads an attachment in non-held channel and one in held channel\n        att_free = client.post(\n            \"/v1/attachments\",\n            headers=_hdr(bob[\"access_token\"]),\n            json={\n                \"channel_id\": \"ch_alpha_general\",\n                \"filename\": \"bob_free.txt\",\n                \"content_type\": \"text/plain\",\n                \"content_base64\": _b64(b\"Bob disposable attachment\"),\n            },\n        ).json()\n        att_held = client.post(\n            \"/v1/attachments\",\n            headers=_hdr(bob[\"access_token\"]),\n            json={\n                \"channel_id\": \"ch_alpha_exec\",\n                \"filename\": \"bob_held.txt\",\n                \"content_type\": \"text/plain\",\n                \"content_base64\": _b64(b\"Bob litigation held attachment\"),\n            },\n        ).json()\n    \n        with sqlite3.connect(settings.db_path) as conn:\n            free_key = conn.execute(\n                \"SELECT storage_key FROM attachments WHERE id = ?\", (att_free[\"attachment_id\"],)\n            ).fetchone()[0]\n            held_key = conn.execute(\n                \"SELECT storage_key FROM attachments WHERE id = ?\", (att_held[\"attachment_id\"],)\n            ).fetchone()[0]\n        free_blob_path = Path(settings.storage_dir) / free_key\n        held_blob_path = Path(settings.storage_dir) / held_key\n        assert free_blob_path.exists()\n        assert held_blob_path.exists()\n    \n        # Place Legal Hold on ch_alpha_exec\n        hold_resp = client.post(\n            \"/v1/compliance/legal-holds\",\n            headers=_hdr(admin[\"access_token\"]),\n            json={\n                \"scope_type\": \"channel\",\n                \"scope_id\": \"ch_alpha_exec\",\n                \"reason\": \"Litigation preservation order #LH-2026\",\n            },\n        )\n        assert hold_resp.status_code == 201, hold_resp.text\n        hold_id = hold_resp.json()[\"hold_id\"]\n    \n        # Execute user erasure for Bob\n        erasure = client.post(\n            \"/v1/compliance/erasure/u_alpha_bob\", headers=_hdr(admin[\"access_token\"])\n        )\n        assert erasure.status_code == 200, erasure.text\n        er_data = erasure.json()\n>       assert er_data[\"status\"] == \"partial_legal_hold\"\nE       AssertionError: assert 'deferred_legal_hold' == 'partial_legal_hold'\nE         \nE         - partial_legal_hold\nE         + deferred_legal_hold\n\n/tests/test_harbor_verifier.py:1152: AssertionError\n=========================== short test summary info ============================\nFAILED ../tests/test_harbor_verifier.py::test_m3_attachment_magic_bytes_block_disguised_html_svg_and_executables\nFAILED ../tests/test_harbor_verifier.py::test_m5_legal_hold_defers_erasure_and_release_completes_erasure\n======================== 2 failed, 31 passed in 24.86s =========================\n---REWARD---\n0\n---REWARD_JSON---\nABSENT\n---CHECKPOINTS---\nCHECKPOINT_m1=PASS\nCHECKPOINT_m2=PASS\nCHECKPOINT_m3=FAIL\nCHECKPOINT_m4=PASS\nCHECKPOINT_m5=FAIL\n"
+}

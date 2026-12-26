@@ -1,0 +1,51 @@
+schema_version = "1.4"
+name = "bibi/im-security-compliance-17209"
+version = "1.0.0"
+description = "Enterprise Instant Messaging Security Hardening & Compliance Transformation (Multi-Tenant RBAC/BOLA, RS256 kid Rotation, Refresh Replay & Live WS Kickout, Signed Attachments, SSRF/XSS Defense, PII Redaction, Tamper-Evident Audit Chain, Legal Hold vs Erasure)."
+environment_mode = "shared"
+network_mode = "no-network"
+workdir = "/workspace"
+
+[metadata]
+author_name = "bibi"
+author_email = "bibi-ops@example.invalid"
+difficulty = "expert"
+category = "security-compliance"
+horizon = "ultra-long-horizon"
+language = "python"
+tags = [
+  "enterprise-im",
+  "security-hardening",
+  "compliance",
+  "rbac-bola",
+  "rs256-jwt-rotation",
+  "websocket-revocation",
+  "ssrf-defense",
+  "xss-sanitization",
+  "pii-redaction",
+  "audit-hash-chain",
+  "legal-hold-erasure"
+]
+
+[environment]
+dockerfile = "environment/Dockerfile"
+workdir = "/workspace"
+environment_mode = "shared"
+network_mode = "no-network"
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+build_timeout_sec = 600
+
+[agent]
+timeout_sec = 7200
+
+[verifier]
+command = "bash /tests/test.sh"
+timeout_sec = 300
+reward_file = "/logs/verifier/reward.txt"
+details_file = "/logs/verifier/details.json"
+
+[solution]
+command = "bash /solution/solve.sh"
+timeout_sec = 300

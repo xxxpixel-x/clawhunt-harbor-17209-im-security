@@ -1,0 +1,95 @@
+{
+  "task_name": "bibi/im-security-compliance-17209",
+  "schema_version": "1.4",
+  "title": "Enterprise Instant Messaging Security Hardening & Compliance Transformation",
+  "milestones": [
+    {
+      "id": "M1",
+      "name": "Multi-Tenant RBAC/ABAC & BOLA/IDOR Defense",
+      "depends_on": [],
+      "checkpoint": "milestones/checkpoints/m1.sh",
+      "pytest_marker": "m1",
+      "target_modules": [
+        "app/messaging.py",
+        "app/attachments.py",
+        "app/ws_manager.py",
+        "app/main.py"
+      ],
+      "deliverables": [
+        "Strict (tenant_id, user_id, role, channel_membership) enforcement across REST, search, attachments, and WebSocket handshake/fanout",
+        "Fail-closed 403/404 responses preventing cross-tenant existence leakage"
+      ]
+    },
+    {
+      "id": "M2",
+      "name": "Asymmetric RS256 Key Rotation, Refresh Replay Detection & Live WS Kickout",
+      "depends_on": ["M1"],
+      "checkpoint": "milestones/checkpoints/m2.sh",
+      "pytest_marker": "m2",
+      "target_modules": [
+        "app/auth.py",
+        "app/db.py",
+        "app/ws_manager.py",
+        "app/main.py"
+      ],
+      "deliverables": [
+        "RSA-2048 RS256 keyset with active/previous/retired kid lifecycle and POST /v1/admin/keys/rotate",
+        "Rejection of alg=none, HS256 key confusion, unknown/retired kid, and revoked jti",
+        "Single-use refresh token families with instant whole-family revocation on replay",
+        "Immediate WebSocket kickout (4401/4403) on member removal, logout, or refresh replay with zero leaked subsequent broadcasts"
+      ]
+    },
+    {
+      "id": "M3",
+      "name": "Signed Attachment Downloads, Path-Traversal & MIME-Sniffing Defense",
+      "depends_on": ["M1"],
+      "checkpoint": "milestones/checkpoints/m3.sh",
+      "pytest_marker": "m3",
+      "target_modules": [
+        "app/attachments.py",
+        "app/db.py",
+        "app/main.py"
+      ],
+      "deliverables": [
+        "Opaque UUID blob storage keys outside web root with strict path-traversal and symlink containment guards",
+        "Short-lived HMAC-SHA256 signed download URLs bound to (tenant_id, attachment_id, exp)",
+        "Magic-byte verification against MIME allowlist blocking disguised HTML/JS/SVG/executables",
+        "Hardened download headers: Content-Disposition: attachment and X-Content-Type-Options: nosniff"
+      ]
+    },
+    {
+      "id": "M4",
+      "name": "Link Preview SSRF Protection & Rich-Text XSS Sanitization",
+      "depends_on": ["M1"],
+      "checkpoint": "milestones/checkpoints/m4.sh",
+      "pytest_marker": "m4",
+      "target_modules": [
+        "app/preview.py",
+        "app/messaging.py"
+      ],
+      "deliverables": [
+        "SSRF firewall blocking loopback, link-local/metadata, RFC1918, CGNAT, IPv4-mapped IPv6, non-HTTP schemes, DNS rebinding, and unsafe redirect hops (max_redirects <= 3)",
+        "Deterministic offline resolver/transport hooks preserving allowed public link previews",
+        "Allowlist HTML sanitizer stripping script/iframe/object/event handlers/javascript URIs while preserving benign formatting"
+      ]
+    },
+    {
+      "id": "M5",
+      "name": "PII Redaction, Tamper-Evident Audit Hash Chain & Legal Hold vs Erasure Governance",
+      "depends_on": ["M1", "M2", "M3", "M4"],
+      "checkpoint": "milestones/checkpoints/m5.sh",
+      "pytest_marker": "m5",
+      "target_modules": [
+        "app/compliance.py",
+        "app/messaging.py",
+        "app/db.py",
+        "app/main.py"
+      ],
+      "deliverables": [
+        "Synthetic PII redaction (Luhn credit card, SSN/National ID, email, phone) in audit logs and tenant DLP message mode",
+        "Append-only SHA-256 hash-chained audit ledger with chain anchor state and tamper verification endpoint",
+        "Legal Hold vs user erasure conflict resolution (deferring held messages, purging non-held messages + search index + unreferenced blobs, and completing deferred erasure upon hold release)"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+flowchart TD
+    M1["M1: Multi-Tenant RBAC/ABAC & BOLA/IDOR Defense<br/>(REST, Search, Attachments, WS Handshake)"]
+    M2["M2: RS256 kid Rotation, Refresh Replay Detection<br/>& Live WebSocket Revocation Kickout"]
+    M3["M3: HMAC Signed Attachments, Path-Traversal/<br/>Symlink Defense & Magic-Byte MIME Validation"]
+    M4["M4: Link Preview SSRF / DNS Rebinding Defense<br/>& Rich-Text XSS Sanitization"]
+    M5["M5: PII Redaction, SHA-256 Tamper-Evident Audit Chain<br/>& Legal Hold vs Erasure Coordination"]
+
+    M1 --> M2
+    M1 --> M3
+    M1 --> M4
+    M2 --> M5
+    M3 --> M5
+    M4 --> M5

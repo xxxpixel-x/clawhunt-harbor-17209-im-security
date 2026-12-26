@@ -1,0 +1,2704 @@
+diff -ruN a/app/attachments.py b/app/attachments.py
+--- a/app/attachments.py	2026-12-26 13:01:39.482083451 +0000
++++ b/app/attachments.py	2026-12-26 13:07:50.414259079 +0000
+@@ -1,10 +1,12 @@
+-"""Attachment storage and downloads (Baseline: unsigned, path-traversal & MIME-spoof vulnerable)."""
++"""Hardened attachment storage: UUID keys, HMAC-SHA256 signed URLs, path-traversal/symlink guards, and magic-byte validation."""
+ 
+ from __future__ import annotations
+ 
+ import base64
+ import hashlib
+-import os
++import hmac
++import re
++import time
+ import uuid
+ from pathlib import Path
+ from typing import Any
+@@ -16,9 +18,136 @@
+ from app.config import Settings
+ from app.db import Database, utc_now_iso
+ 
++ALLOWED_MIME_TYPES = frozenset(
++    {"text/plain", "image/png", "image/jpeg", "image/gif", "application/pdf"}
++)
++
++_ACTIVE_CONTENT_PATTERNS = (
++    b"<script",
++    b"<!doctype html",
++    b"<html",
++    b"<svg",
++    b"<iframe",
++    b"<object",
++    b"<embed",
++    b"javascript:",
++    b"<?php",
++)
++
++_EXECUTABLE_PREFIXES = (
++    b"\x7fELF",  # ELF binary
++    b"MZ",       # PE / DOS executable
++    b"\xfe\xed\xfa",
++    b"\xcf\xfa\xed\xfe",
++    b"#!/",      # Shell script shebang
++)
++
++_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
++
++
++def _validate_upload_filename(filename: str) -> str:
++    if (
++        not filename
++        or ".." in filename
++        or "/" in filename
++        or "\\" in filename
++        or "\x00" in filename
++    ):
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Invalid attachment filename (path traversal rejected)",
++        )
++    sanitized = _SAFE_FILENAME_RE.sub("_", filename).lstrip(".")
++    if not sanitized:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Invalid attachment filename",
++        )
++    return sanitized[:120]
++
++
++def detect_and_validate_mime(raw_bytes: bytes, declared_content_type: str) -> str:
++    """Validate uploaded bytes against strict magic-byte signatures and MIME allowlist."""
++    mime = (declared_content_type or "").split(";", 1)[0].strip().lower()
++    if mime not in ALLOWED_MIME_TYPES:
++        raise HTTPException(
++            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
++            detail=f"Disallowed MIME type: {mime}",
++        )
++
++    if not raw_bytes:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Empty attachment payload not allowed",
++        )
++
++    head = raw_bytes[:512]
++    head_lower = head.lower()
++
++    for prefix in _EXECUTABLE_PREFIXES:
++        if raw_bytes.startswith(prefix):
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Executable binary payload rejected",
++            )
++
++    if mime == "image/png":
++        if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Magic-byte mismatch: payload is not a valid PNG",
++            )
++        return "image/png"
++
++    if mime == "image/jpeg":
++        if not raw_bytes.startswith(b"\xff\xd8\xff"):
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Magic-byte mismatch: payload is not a valid JPEG",
++            )
++        return "image/jpeg"
++
++    if mime == "image/gif":
++        if not (raw_bytes.startswith(b"GIF87a") or raw_bytes.startswith(b"GIF89a")):
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Magic-byte mismatch: payload is not a valid GIF",
++            )
++        return "image/gif"
++
++    if mime == "application/pdf":
++        if not raw_bytes.startswith(b"%PDF-"):
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Magic-byte mismatch: payload is not a valid PDF",
++            )
++        return "application/pdf"
++
++    # text/plain: reject binary payloads and disguised HTML/JS/SVG active content
++    if b"\x00" in raw_bytes:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Binary data disguised as text/plain rejected",
++        )
++    try:
++        raw_bytes.decode("utf-8")
++    except UnicodeDecodeError as exc:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Invalid UTF-8 content for text/plain",
++        ) from exc
++
++    for pattern in _ACTIVE_CONTENT_PATTERNS:
++        if pattern in head_lower:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Disguised active HTML/script/SVG content rejected",
++            )
++    return "text/plain"
++
+ 
+ class AttachmentService:
+-    """Baseline attachment manager trusting client filenames and MIME types."""
++    """Hardened attachment store using UUID blob keys and short-lived HMAC-SHA256 signed URLs."""
+ 
+     def __init__(
+         self, db: Database, settings: Settings, compliance: ComplianceService
+@@ -26,9 +155,70 @@
+         self.db = db
+         self.settings = settings
+         self.compliance = compliance
+-        self.storage_dir = Path(settings.storage_dir)
++        self.storage_dir = Path(settings.storage_dir).resolve()
+         self.storage_dir.mkdir(parents=True, exist_ok=True)
+ 
++    def _compute_signature(self, attachment_id: str, tenant_id: str, exp: int) -> str:
++        msg = f"{attachment_id}:{tenant_id}:{exp}".encode("utf-8")
++        key = self.settings.attachment_signing_secret.encode("utf-8")
++        return hmac.new(key, msg, hashlib.sha256).hexdigest()
++
++    def _build_signed_url(
++        self, attachment_id: str, tenant_id: str, ttl_seconds: int | None = None
++    ) -> tuple[str, int]:
++        ttl = ttl_seconds if ttl_seconds is not None else self.settings.signed_url_ttl_seconds
++        exp = int(time.time()) + ttl
++        sig = self._compute_signature(attachment_id, tenant_id, exp)
++        url = f"/v1/attachments/{attachment_id}/download?exp={exp}&tid={tenant_id}&sig={sig}"
++        return url, exp
++
++    def _resolve_safe_blob_path(self, storage_key: str) -> Path:
++        if (
++            not storage_key
++            or ".." in storage_key
++            or "/" in storage_key
++            or "\\" in storage_key
++            or "\x00" in storage_key
++        ):
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Unsafe storage key rejected",
++            )
++        candidate = self.storage_dir / storage_key
++        if candidate.is_symlink():
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Symlink attachment target rejected",
++            )
++        resolved = candidate.resolve()
++        if not resolved.is_relative_to(self.storage_dir):
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Storage path escape rejected",
++            )
++        return resolved
++
++    def _authorize_channel_member(
++        self, conn: Any, principal: AuthPrincipal, channel_id: str
++    ) -> Any:
++        channel = conn.execute(
++            "SELECT id, tenant_id FROM channels WHERE id = ?", (channel_id,)
++        ).fetchone()
++        if not channel or channel["tenant_id"] != principal.tenant_id:
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found"
++            )
++        member = conn.execute(
++            "SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?",
++            (channel_id, principal.user_id),
++        ).fetchone()
++        if not member:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Not a member of this channel",
++            )
++        return channel
++
+     def upload_attachment(
+         self,
+         principal: AuthPrincipal,
+@@ -38,8 +228,7 @@
+         content_base64: str,
+         message_id: str | None = None,
+     ) -> dict[str, Any]:
+-        # Baseline flaw: no tenant/channel membership check, no magic-byte validation,
+-        # and uses client-supplied filename directly as storage_key!
++        safe_filename = _validate_upload_filename(filename)
+         try:
+             raw_bytes = base64.b64decode(content_base64, validate=True)
+         except Exception as exc:
+@@ -48,19 +237,14 @@
+                 detail="Invalid base64 payload",
+             ) from exc
+ 
++        verified_mime = detect_and_validate_mime(raw_bytes, content_type)
++
+         with self.db.connect() as conn:
+-            channel = conn.execute(
+-                "SELECT id, tenant_id FROM channels WHERE id = ?", (channel_id,)
+-            ).fetchone()
+-            if not channel:
+-                raise HTTPException(
+-                    status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found"
+-                )
++            channel = self._authorize_channel_member(conn, principal, channel_id)
+ 
+             aid = f"att_{uuid.uuid4().hex[:12]}"
+-            storage_key = filename
+-            dest = Path(os.path.join(str(self.storage_dir), storage_key))
+-            dest.parent.mkdir(parents=True, exist_ok=True)
++            storage_key = f"{uuid.uuid4().hex}.blob"
++            dest = self._resolve_safe_blob_path(storage_key)
+             dest.write_bytes(raw_bytes)
+             now = utc_now_iso()
+             digest = hashlib.sha256(raw_bytes).hexdigest()
+@@ -79,8 +263,8 @@
+                     channel_id,
+                     principal.user_id,
+                     message_id,
+-                    filename,
+-                    content_type,
++                    safe_filename,
++                    verified_mime,
+                     storage_key,
+                     len(raw_bytes),
+                     digest,
+@@ -89,30 +273,51 @@
+             )
+             conn.commit()
+ 
++        signed_url, exp = self._build_signed_url(aid, channel["tenant_id"])
+         self.compliance.record_audit(
+             tenant_id=channel["tenant_id"],
+             actor_id=principal.user_id,
+             action="attachment.uploaded",
+             resource_type="attachment",
+             resource_id=aid,
+-            details={"channel_id": channel_id, "filename": filename, "content_type": content_type},
++            details={
++                "channel_id": channel_id,
++                "filename": safe_filename,
++                "content_type": verified_mime,
++                "storage_key": storage_key,
++            },
+         )
+         return {
+             "attachment_id": aid,
+             "channel_id": channel_id,
+-            "filename": filename,
+-            "content_type": content_type,
++            "filename": safe_filename,
++            "content_type": verified_mime,
+             "size_bytes": len(raw_bytes),
+-            "download_url": f"/v1/attachments/{aid}/download",
++            "storage_key": storage_key,
++            "download_url": signed_url,
++            "expires_at": exp,
+         }
+ 
+     def create_signed_download_url(
+         self, principal: AuthPrincipal, attachment_id: str
+     ) -> dict[str, Any]:
+-        # Baseline flaw: returns unsigned URL without tenant/membership check.
++        with self.db.connect() as conn:
++            row = conn.execute(
++                "SELECT id, tenant_id, channel_id FROM attachments WHERE id = ? AND deleted_at IS NULL",
++                (attachment_id,),
++            ).fetchone()
++            if not row or row["tenant_id"] != principal.tenant_id:
++                raise HTTPException(
++                    status_code=status.HTTP_404_NOT_FOUND,
++                    detail="Attachment not found",
++                )
++            self._authorize_channel_member(conn, principal, row["channel_id"])
++
++        signed_url, exp = self._build_signed_url(attachment_id, row["tenant_id"])
+         return {
+             "attachment_id": attachment_id,
+-            "download_url": f"/v1/attachments/{attachment_id}/download",
++            "download_url": signed_url,
++            "expires_at": exp,
+         }
+ 
+     def download_attachment(
+@@ -124,22 +329,62 @@
+         sig: str | None = None,
+         file_override: str | None = None,
+     ) -> tuple[bytes, str, str, dict[str, str]]:
+-        # Baseline flaw: allows unsigned downloads, skips tenant/membership check,
+-        # allows path traversal via storage_key or file_override, and omits nosniff/attachment headers!
++        if file_override is not None:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Direct file path override is forbidden",
++            )
++
++        if principal is None:
++            raise HTTPException(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail="Authentication required",
++            )
++
+         with self.db.connect() as conn:
+             row = conn.execute(
+                 "SELECT * FROM attachments WHERE id = ? AND deleted_at IS NULL",
+                 (attachment_id,),
+             ).fetchone()
+-        if not row:
++            if not row or row["tenant_id"] != principal.tenant_id:
++                raise HTTPException(
++                    status_code=status.HTTP_404_NOT_FOUND,
++                    detail="Attachment not found",
++                )
++            self._authorize_channel_member(conn, principal, row["channel_id"])
++
++        if exp is None or not tid or not sig:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Signed download URL parameters (exp, tid, sig) are required",
++            )
++        if tid != row["tenant_id"]:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Signed URL tenant binding mismatch",
++            )
++        if int(exp) < int(time.time()):
+             raise HTTPException(
+-                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Signed download URL has expired",
++            )
++        expected_sig = self._compute_signature(attachment_id, tid, int(exp))
++        if not hmac.compare_digest(expected_sig, sig):
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Invalid download URL signature",
+             )
+ 
+-        target_rel = file_override if file_override else row["storage_key"]
+-        target_path = Path(os.path.join(str(self.storage_dir), target_rel))
+-        if not target_path.exists():
++        resolved_path = self._resolve_safe_blob_path(str(row["storage_key"]))
++        if not resolved_path.is_file():
+             raise HTTPException(
+-                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment blob missing"
++                status_code=status.HTTP_404_NOT_FOUND,
++                detail="Attachment blob missing",
+             )
+-        return target_path.read_bytes(), row["content_type"], row["filename"], {}
++
++        safe_filename = _SAFE_FILENAME_RE.sub("_", str(row["filename"])).lstrip(".") or "attachment.bin"
++        headers = {
++            "Content-Disposition": f'attachment; filename="{safe_filename}"',
++            "X-Content-Type-Options": "nosniff",
++        }
++        return resolved_path.read_bytes(), str(row["content_type"]), safe_filename, headers
+diff -ruN a/app/auth.py b/app/auth.py
+--- a/app/auth.py	2026-12-26 13:01:23.292506157 +0000
++++ b/app/auth.py	2026-12-26 13:37:52.273973589 +0000
+@@ -1,19 +1,22 @@
+-"""Authentication & token management (Baseline: static HS256, no rotation or replay defense)."""
++"""Hardened Authentication: RSA-2048 RS256 with kid rotation, refresh replay detection, and session revocation."""
+ 
+ from __future__ import annotations
+ 
+-import base64
++import hashlib
+ import json
+ import time
+ import uuid
+ from dataclasses import dataclass
++from functools import lru_cache
+ from typing import Any
+ 
+ import jwt
++from cryptography.hazmat.primitives import serialization
++from cryptography.hazmat.primitives.asymmetric import rsa
+ from fastapi import HTTPException, status
+ 
+ from app.config import Settings
+-from app.db import Database, verify_password
++from app.db import Database, utc_now_iso, verify_password
+ 
+ 
+ @dataclass
+@@ -26,12 +29,126 @@
+     family_id: str
+ 
+ 
++class RefreshReplayError(Exception):
++    """Raised when an already-used or revoked refresh token is replayed."""
++
++    def __init__(self, user_id: str, tenant_id: str, family_id: str) -> None:
++        super().__init__("Refresh token replay detected")
++        self.user_id = user_id
++        self.tenant_id = tenant_id
++        self.family_id = family_id
++
++
++def _generate_rsa2048_keypair() -> tuple[str, str, str]:
++    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++    private_pem = private_key.private_bytes(
++        encoding=serialization.Encoding.PEM,
++        format=serialization.PrivateFormat.PKCS8,
++        encryption_algorithm=serialization.NoEncryption(),
++    ).decode("ascii")
++    public_pem = private_key.public_key().public_bytes(
++        encoding=serialization.Encoding.PEM,
++        format=serialization.PublicFormat.SubjectPublicKeyInfo,
++    ).decode("ascii")
++    kid = f"rsa-{uuid.uuid4().hex[:12]}"
++    return kid, private_pem, public_pem
++
++
++@lru_cache(maxsize=1)
++def _bootstrap_rsa2048_material() -> tuple[str, str]:
++    """Generate one ephemeral RSA-2048 keypair per process for initial DB seeding."""
++    _kid, private_pem, public_pem = _generate_rsa2048_keypair()
++    return private_pem, public_pem
++
++
++def _token_sha256(token: str) -> str:
++    return hashlib.sha256(token.encode("utf-8")).hexdigest()
++
++
+ class AuthService:
+-    """Baseline JWT service using a single static HS256 secret."""
++    """RS256 asymmetric JWT service with kid rotation, single-use refresh families, and revocation."""
+ 
+-    def __init__(self, db: Database, settings: Settings) -> None:
++    def __init__(
++        self, db: Database, settings: Settings, compliance: Any | None = None
++    ) -> None:
+         self.db = db
+         self.settings = settings
++        self.compliance = compliance
++        self._ensure_active_signing_key()
++
++    def _ensure_active_signing_key(self) -> dict[str, str]:
++        with self.db.connect() as conn:
++            row = conn.execute(
++                "SELECT kid, algorithm, private_pem, public_pem FROM signing_keys WHERE status = 'active' LIMIT 1"
++            ).fetchone()
++            if row:
++                return dict(row)
++            private_pem, public_pem = _bootstrap_rsa2048_material()
++            kid = f"rsa-{uuid.uuid4().hex[:12]}"
++            conn.execute(
++                """
++                INSERT INTO signing_keys (kid, algorithm, private_pem, public_pem, status, created_at)
++                VALUES (?, 'RS256', ?, ?, 'active', ?)
++                """,
++                (kid, private_pem, public_pem, utc_now_iso()),
++            )
++            conn.commit()
++            return {
++                "kid": kid,
++                "algorithm": "RS256",
++                "private_pem": private_pem,
++                "public_pem": public_pem,
++            }
++
++    def _get_active_key(self) -> dict[str, str]:
++        return self._ensure_active_signing_key()
++
++    def _get_verification_key(self, kid: str) -> dict[str, str] | None:
++        with self.db.connect() as conn:
++            row = conn.execute(
++                """
++                SELECT kid, algorithm, public_pem, status
++                FROM signing_keys
++                WHERE kid = ? AND status IN ('active', 'previous')
++                """,
++                (kid,),
++            ).fetchone()
++        return dict(row) if row else None
++
++    def is_token_revoked(self, jti: str, family_id: str) -> bool:
++        with self.db.connect() as conn:
++            if jti:
++                jti_row = conn.execute(
++                    "SELECT 1 FROM revoked_jtis WHERE jti = ?", (jti,)
++                ).fetchone()
++                if jti_row:
++                    return True
++            if family_id:
++                fam_row = conn.execute(
++                    "SELECT 1 FROM revoked_families WHERE family_id = ?", (family_id,)
++                ).fetchone()
++                if fam_row:
++                    return True
++        return False
++
++    def _audit(
++        self,
++        tenant_id: str,
++        actor_id: str,
++        action: str,
++        resource_type: str,
++        resource_id: str,
++        details: dict[str, Any],
++    ) -> None:
++        if self.compliance is not None:
++            self.compliance.record_audit(
++                tenant_id=tenant_id,
++                actor_id=actor_id,
++                action=action,
++                resource_type=resource_type,
++                resource_id=resource_id,
++                details=details,
++            )
+ 
+     def authenticate(self, username: str, password: str) -> dict[str, Any]:
+         with self.db.connect() as conn:
+@@ -39,14 +156,47 @@
+                 "SELECT id, tenant_id, username, password_hash, role, is_erased FROM users WHERE username = ?",
+                 (username,),
+             ).fetchone()
+-        if not row or not verify_password(password, row["password_hash"]):
++        if not row or row["is_erased"] or not verify_password(password, row["password_hash"]):
+             raise HTTPException(
+                 status_code=status.HTTP_401_UNAUTHORIZED,
+                 detail="Invalid credentials",
+             )
++
+         family_id = str(uuid.uuid4())
+-        access_token = self._issue_token(row, token_type="access", family_id=family_id)
+-        refresh_token = self._issue_token(row, token_type="refresh", family_id=family_id)
++        active_key = self._get_active_key()
++        access_token, _ = self._issue_token(row, "access", family_id, active_key)
++        refresh_token, refresh_meta = self._issue_token(row, "refresh", family_id, active_key)
++
++        with self.db.connect() as conn:
++            conn.execute(
++                """
++                INSERT INTO refresh_tokens (
++                    jti, family_id, user_id, tenant_id, token_hash,
++                    used_at, revoked_at, expires_at, created_at
++                )
++                VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
++                """,
++                (
++                    refresh_meta["jti"],
++                    family_id,
++                    row["id"],
++                    row["tenant_id"],
++                    _token_sha256(refresh_token),
++                    refresh_meta["exp"],
++                    utc_now_iso(),
++                ),
++            )
++            conn.commit()
++
++        self._audit(
++            tenant_id=row["tenant_id"],
++            actor_id=row["id"],
++            action="auth.login",
++            resource_type="session",
++            resource_id=family_id,
++            details={"kid": active_key["kid"], "username": row["username"]},
++        )
++
+         return {
+             "access_token": access_token,
+             "refresh_token": refresh_token,
+@@ -54,128 +204,378 @@
+             "user_id": row["id"],
+             "tenant_id": row["tenant_id"],
+             "role": row["role"],
+-            "kid": "static-hs256",
++            "kid": active_key["kid"],
+         }
+ 
+-    def _issue_token(self, user_row: Any, token_type: str, family_id: str) -> str:
++    def _issue_token(
++        self,
++        user_row: Any,
++        token_type: str,
++        family_id: str,
++        signing_key: dict[str, str],
++    ) -> tuple[str, dict[str, Any]]:
+         now = int(time.time())
+         ttl = (
+             self.settings.access_token_ttl_seconds
+             if token_type == "access"
+             else self.settings.refresh_token_ttl_seconds
+         )
++        jti = str(uuid.uuid4())
++        exp = now + ttl
+         payload = {
+             "sub": user_row["id"],
+             "tid": user_row["tenant_id"],
+             "username": user_row["username"],
+             "role": user_row["role"],
+             "type": token_type,
+-            "jti": str(uuid.uuid4()),
++            "jti": jti,
+             "fam": family_id,
+             "iat": now,
+-            "exp": now + ttl,
++            "exp": exp,
+         }
+-        return jwt.encode(
++        encoded = jwt.encode(
+             payload,
+-            self.settings.jwt_secret,
+-            algorithm="HS256",
+-            headers={"kid": "static-hs256"},
++            signing_key["private_pem"],
++            algorithm="RS256",
++            headers={"kid": signing_key["kid"], "typ": "JWT"},
+         )
++        return encoded, {"jti": jti, "exp": exp}
+ 
+-    def verify_access_token(self, token: str) -> AuthPrincipal:
++    def _decode_verified_jwt(self, token: str, expected_type: str) -> dict[str, Any]:
+         try:
+             header = jwt.get_unverified_header(token)
+         except Exception as exc:
+             raise HTTPException(
+                 status_code=status.HTTP_401_UNAUTHORIZED,
+-                detail="Malformed token",
++                detail="Malformed token header",
+             ) from exc
+ 
+-        # Baseline flaw: accepts alg=none without verifying signature!
+-        if str(header.get("alg", "")).lower() == "none":
+-            try:
+-                payload = jwt.decode(token, options={"verify_signature": False})
+-            except Exception as exc:
+-                raise HTTPException(
+-                    status_code=status.HTTP_401_UNAUTHORIZED,
+-                    detail="Invalid token payload",
+-                ) from exc
+-        else:
+-            try:
+-                payload = jwt.decode(
+-                    token,
+-                    self.settings.jwt_secret,
+-                    algorithms=["HS256"],
+-                )
+-            except Exception as exc:
+-                raise HTTPException(
+-                    status_code=status.HTTP_401_UNAUTHORIZED,
+-                    detail="Invalid or expired token",
+-                ) from exc
++        alg = str(header.get("alg") or "")
++        if alg != "RS256":
++            raise HTTPException(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail="Unsupported or disallowed JWT algorithm",
++            )
+ 
+-        if payload.get("type") != "access":
++        kid = str(header.get("kid") or "")
++        if not kid:
+             raise HTTPException(
+                 status_code=status.HTTP_401_UNAUTHORIZED,
+-                detail="Expected access token",
++                detail="Missing key identifier (kid)",
+             )
+ 
+-        return AuthPrincipal(
+-            user_id=str(payload["sub"]),
+-            tenant_id=str(payload["tid"]),
+-            username=str(payload.get("username", "")),
+-            role=str(payload.get("role", "member")),
+-            jti=str(payload.get("jti", "")),
+-            family_id=str(payload.get("fam", "")),
+-        )
++        key_row = self._get_verification_key(kid)
++        if not key_row:
++            raise HTTPException(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail="Unknown or retired signing key",
++            )
+ 
+-    def refresh_tokens(self, refresh_token: str) -> dict[str, Any]:
+-        # Baseline flaw: does not track single-use refresh tokens or revoke replay families.
+         try:
+             payload = jwt.decode(
+-                refresh_token,
+-                self.settings.jwt_secret,
+-                algorithms=["HS256"],
++                token,
++                key_row["public_pem"],
++                algorithms=["RS256"],
++                options={"require": ["sub", "tid", "jti", "fam", "exp", "type"]},
+             )
+         except Exception as exc:
+             raise HTTPException(
+                 status_code=status.HTTP_401_UNAUTHORIZED,
+-                detail="Invalid refresh token",
++                detail="Invalid or expired token signature",
+             ) from exc
+ 
+-        if payload.get("type") != "refresh":
++        if payload.get("type") != expected_type:
++            raise HTTPException(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail=f"Expected {expected_type} token",
++            )
++        return payload
++
++    def verify_access_token(self, token: str) -> AuthPrincipal:
++        payload = self._decode_verified_jwt(token, expected_type="access")
++        jti = str(payload["jti"])
++        family_id = str(payload["fam"])
++        user_id = str(payload["sub"])
++
++        if self.is_token_revoked(jti, family_id):
+             raise HTTPException(
+                 status_code=status.HTTP_401_UNAUTHORIZED,
+-                detail="Expected refresh token",
++                detail="Token or session family has been revoked",
+             )
+ 
+         with self.db.connect() as conn:
++            user = conn.execute(
++                "SELECT id, tenant_id, username, role, is_erased FROM users WHERE id = ?",
++                (user_id,),
++            ).fetchone()
++        if not user or user["is_erased"] or user["tenant_id"] != str(payload["tid"]):
++            raise HTTPException(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail="User inactive or invalid tenant binding",
++            )
++
++        return AuthPrincipal(
++            user_id=user["id"],
++            tenant_id=user["tenant_id"],
++            username=user["username"],
++            role=user["role"],
++            jti=jti,
++            family_id=family_id,
++        )
++
++    def _revoke_family(
++        self, family_id: str, user_id: str, tenant_id: str, reason: str
++    ) -> None:
++        now = utc_now_iso()
++        with self.db.connect() as conn:
++            conn.execute(
++                """
++                INSERT OR REPLACE INTO revoked_families (family_id, user_id, revoked_at, reason)
++                VALUES (?, ?, ?, ?)
++                """,
++                (family_id, user_id, now, reason),
++            )
++            conn.execute(
++                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?",
++                (now, family_id),
++            )
++            conn.commit()
++        self._audit(
++            tenant_id=tenant_id,
++            actor_id=user_id,
++            action="auth.family_revoked",
++            resource_type="token_family",
++            resource_id=family_id,
++            details={"reason": reason},
++        )
++
++    def revoke_all_user_sessions(
++        self, user_id: str, tenant_id: str, reason: str = "user_erased"
++    ) -> list[str]:
++        now = utc_now_iso()
++        with self.db.connect() as conn:
++            rows = conn.execute(
++                "SELECT DISTINCT family_id FROM refresh_tokens WHERE user_id = ?",
++                (user_id,),
++            ).fetchall()
++            families = [r["family_id"] for r in rows]
++            for fam in families:
++                conn.execute(
++                    """
++                    INSERT OR REPLACE INTO revoked_families (family_id, user_id, revoked_at, reason)
++                    VALUES (?, ?, ?, ?)
++                    """,
++                    (fam, user_id, now, reason),
++                )
++            conn.execute(
++                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
++                (now, user_id),
++            )
++            conn.commit()
++        return families
++
++    def refresh_tokens(self, refresh_token: str) -> dict[str, Any]:
++        payload = self._decode_verified_jwt(refresh_token, expected_type="refresh")
++        jti = str(payload["jti"])
++        family_id = str(payload["fam"])
++        user_id = str(payload["sub"])
++        tenant_id = str(payload["tid"])
++        presented_hash = _token_sha256(refresh_token)
++
++        with self.db.connect() as conn:
+             row = conn.execute(
+-                "SELECT id, tenant_id, username, role FROM users WHERE id = ?",
+-                (payload["sub"],),
++                "SELECT * FROM refresh_tokens WHERE jti = ?", (jti,)
++            ).fetchone()
++            fam_revoked = conn.execute(
++                "SELECT 1 FROM revoked_families WHERE family_id = ?", (family_id,)
++            ).fetchone()
++
++        if not row or row["token_hash"] != presented_hash:
++            raise HTTPException(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail="Unknown refresh token",
++            )
++
++        if fam_revoked or row["revoked_at"] is not None or row["used_at"] is not None:
++            # Replay or revoked family reuse detected: revoke the entire token family immediately!
++            self._revoke_family(
++                family_id=family_id,
++                user_id=user_id,
++                tenant_id=tenant_id,
++                reason="refresh_token_replay",
++            )
++            raise RefreshReplayError(
++                user_id=user_id, tenant_id=tenant_id, family_id=family_id
++            )
++
++        now = utc_now_iso()
++        with self.db.connect() as conn:
++            cur = conn.execute(
++                """
++                UPDATE refresh_tokens
++                SET used_at = ?
++                WHERE jti = ? AND used_at IS NULL AND revoked_at IS NULL
++                """,
++                (now, jti),
++            )
++            if cur.rowcount != 1:
++                conn.commit()
++                self._revoke_family(
++                    family_id=family_id,
++                    user_id=user_id,
++                    tenant_id=tenant_id,
++                    reason="refresh_token_replay",
++                )
++                raise RefreshReplayError(
++                    user_id=user_id, tenant_id=tenant_id, family_id=family_id
++                )
++
++            user_row = conn.execute(
++                "SELECT id, tenant_id, username, role, is_erased FROM users WHERE id = ?",
++                (user_id,),
+             ).fetchone()
+-        if not row:
+-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
++            if not user_row or user_row["is_erased"]:
++                conn.commit()
++                raise HTTPException(
++                    status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive"
++                )
++
++            active_key = self._get_active_key()
++            new_access, _ = self._issue_token(user_row, "access", family_id, active_key)
++            new_refresh, new_meta = self._issue_token(
++                user_row, "refresh", family_id, active_key
++            )
++            conn.execute(
++                """
++                INSERT INTO refresh_tokens (
++                    jti, family_id, user_id, tenant_id, token_hash,
++                    used_at, revoked_at, expires_at, created_at
++                )
++                VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
++                """,
++                (
++                    new_meta["jti"],
++                    family_id,
++                    user_row["id"],
++                    user_row["tenant_id"],
++                    _token_sha256(new_refresh),
++                    new_meta["exp"],
++                    now,
++                ),
++            )
++            conn.commit()
++
++        self._audit(
++            tenant_id=tenant_id,
++            actor_id=user_id,
++            action="auth.refresh_rotated",
++            resource_type="token_family",
++            resource_id=family_id,
++            details={"old_jti": jti, "new_jti": new_meta["jti"], "kid": active_key["kid"]},
++        )
+ 
+-        family_id = str(payload.get("fam") or uuid.uuid4())
+         return {
+-            "access_token": self._issue_token(row, "access", family_id),
+-            "refresh_token": self._issue_token(row, "refresh", family_id),
++            "access_token": new_access,
++            "refresh_token": new_refresh,
+             "token_type": "bearer",
+-            "kid": "static-hs256",
++            "kid": active_key["kid"],
+         }
+ 
+     def logout(self, principal: AuthPrincipal) -> dict[str, Any]:
+-        # Baseline flaw: stateless no-op; does not revoke JTI or kick WebSocket sessions.
++        now = utc_now_iso()
++        with self.db.connect() as conn:
++            conn.execute(
++                """
++                INSERT OR REPLACE INTO revoked_jtis (jti, family_id, user_id, revoked_at, reason)
++                VALUES (?, ?, ?, ?, 'logout')
++                """,
++                (principal.jti, principal.family_id, principal.user_id, now),
++            )
++            conn.commit()
++        self._revoke_family(
++            family_id=principal.family_id,
++            user_id=principal.user_id,
++            tenant_id=principal.tenant_id,
++            reason="logout",
++        )
++        self._audit(
++            tenant_id=principal.tenant_id,
++            actor_id=principal.user_id,
++            action="auth.logout",
++            resource_type="session",
++            resource_id=principal.family_id,
++            details={"jti": principal.jti},
++        )
+         return {"status": "logged_out", "revoked_ws_connections": 0}
+ 
+-    def rotate_signing_key(self, principal: AuthPrincipal, retire_previous: bool = False) -> dict[str, Any]:
+-        # Baseline flaw: static HS256 secret cannot rotate asymmetric keys and skips admin check.
++    def rotate_signing_key(
++        self, principal: AuthPrincipal, retire_previous: bool = False
++    ) -> dict[str, Any]:
++        if principal.role != "admin":
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Admin privileges required to rotate signing keys",
++            )
++
++        new_kid, private_pem, public_pem = _generate_rsa2048_keypair()
++        now = utc_now_iso()
++        previous_kid: str | None = None
++
++        with self.db.connect() as conn:
++            active_row = conn.execute(
++                "SELECT kid FROM signing_keys WHERE status = 'active' LIMIT 1"
++            ).fetchone()
++            conn.execute(
++                "UPDATE signing_keys SET status = 'retired' WHERE status = 'previous'"
++            )
++            if active_row:
++                next_status = "retired" if retire_previous else "previous"
++                conn.execute(
++                    "UPDATE signing_keys SET status = ? WHERE kid = ?",
++                    (next_status, active_row["kid"]),
++                )
++                previous_kid = None if retire_previous else active_row["kid"]
++
++            conn.execute(
++                """
++                INSERT INTO signing_keys (kid, algorithm, private_pem, public_pem, status, created_at)
++                VALUES (?, 'RS256', ?, ?, 'active', ?)
++                """,
++                (new_kid, private_pem, public_pem, now),
++            )
++            conn.commit()
++
++        self._audit(
++            tenant_id=principal.tenant_id,
++            actor_id=principal.user_id,
++            action="auth.signing_key_rotated",
++            resource_type="signing_key",
++            resource_id=new_kid,
++            details={"previous_kid": previous_kid, "retire_previous": retire_previous},
++        )
+         return {
+-            "active_kid": "static-hs256",
+-            "previous_kid": None,
+-            "algorithm": "HS256",
+-            "rotated": False,
++            "active_kid": new_kid,
++            "previous_kid": previous_kid,
++            "algorithm": "RS256",
++            "rotated": True,
+         }
+ 
+     def get_public_jwks(self) -> dict[str, Any]:
+-        return {"keys": []}
++        keys: list[dict[str, Any]] = []
++        with self.db.connect() as conn:
++            rows = conn.execute(
++                """
++                SELECT kid, algorithm, public_pem, status
++                FROM signing_keys
++                WHERE status IN ('active', 'previous')
++                ORDER BY created_at DESC
++                """
++            ).fetchall()
++        for row in rows:
++            pub_key = serialization.load_pem_public_key(row["public_pem"].encode("ascii"))
++            jwk_dict = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(pub_key))
++            jwk_dict["kid"] = row["kid"]
++            jwk_dict["alg"] = row["algorithm"]
++            jwk_dict["use"] = "sig"
++            keys.append(jwk_dict)
++        return {"keys": keys}
+diff -ruN a/app/compliance.py b/app/compliance.py
+--- a/app/compliance.py	2026-12-26 13:02:38.555840186 +0000
++++ b/app/compliance.py	2026-12-26 13:06:48.132180937 +0000
+@@ -1,8 +1,12 @@
+-"""Compliance governance (Baseline: unredacted flat audit log, naive erasure ignoring Legal Hold)."""
++"""Hardened Compliance governance: PII redaction, SHA-256 hash-chained audit logs, and Legal Hold vs Erasure coordination."""
+ 
+ from __future__ import annotations
+ 
++import hashlib
++import hmac
+ import json
++import re
++import threading
+ import uuid
+ from pathlib import Path
+ from typing import Any
+@@ -13,19 +17,106 @@
+ from app.config import Settings
+ from app.db import Database, utc_now_iso
+ 
++GENESIS_HASH = "0" * 64
++
++_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
++_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
++_CN_ID_RE = re.compile(
++    r"\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b"
++)
++_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
++_PHONE_US_RE = re.compile(
++    r"(?<!\w)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}\b"
++)
++_PHONE_CN_RE = re.compile(r"(?<!\w)(?:\+?86[-.\s]?)?1[3-9]\d[-.\s]?\d{4}[-.\s]?\d{4}\b")
++
++
++def luhn_valid(digits: str) -> bool:
++    """Validate a candidate payment card number using the Luhn checksum."""
++    if not digits.isdigit() or not (13 <= len(digits) <= 19):
++        return False
++    total = 0
++    reverse_digits = digits[::-1]
++    for idx, ch in enumerate(reverse_digits):
++        n = int(ch)
++        if idx % 2 == 1:
++            n *= 2
++            if n > 9:
++                n -= 9
++        total += n
++    return total % 10 == 0
++
++
++def _replace_luhn_card(match: re.Match[str]) -> str:
++    raw = match.group(0)
++    digits = re.sub(r"[ -]", "", raw)
++    if luhn_valid(digits):
++        return "[REDACTED_CARD]"
++    return raw
++
+ 
+ def redact_pii_text(text: str) -> str:
+-    """Baseline flaw: does not redact synthetic PII."""
+-    return text
++    """Redact synthetic PII (Luhn credit cards, SSN/National IDs, emails, and phone numbers)."""
++    if not text:
++        return text
++    redacted = _CARD_CANDIDATE_RE.sub(_replace_luhn_card, text)
++    redacted = _SSN_RE.sub("[REDACTED_GOV_ID]", redacted)
++    redacted = _CN_ID_RE.sub("[REDACTED_GOV_ID]", redacted)
++    redacted = _EMAIL_RE.sub("[REDACTED_EMAIL]", redacted)
++    redacted = _PHONE_CN_RE.sub("[REDACTED_PHONE]", redacted)
++    redacted = _PHONE_US_RE.sub("[REDACTED_PHONE]", redacted)
++    return redacted
++
++
++def redact_pii_obj(obj: Any) -> Any:
++    """Recursively redact PII in structured audit payloads."""
++    if isinstance(obj, str):
++        return redact_pii_text(obj)
++    if isinstance(obj, list):
++        return [redact_pii_obj(item) for item in obj]
++    if isinstance(obj, dict):
++        return {str(k): redact_pii_obj(v) for k, v in obj.items()}
++    return obj
++
++
++def compute_audit_entry_hash(
++    prev_hash: str,
++    seq: int,
++    entry_id: str,
++    tenant_id: str,
++    actor_id: str,
++    action: str,
++    resource_type: str,
++    resource_id: str,
++    details_json: str,
++    created_at: str,
++) -> str:
++    payload = {
++        "seq": seq,
++        "id": entry_id,
++        "tenant_id": tenant_id,
++        "actor_id": actor_id,
++        "action": action,
++        "resource_type": resource_type,
++        "resource_id": resource_id,
++        "details_json": details_json,
++        "created_at": created_at,
++    }
++    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++    return hashlib.sha256(f"{prev_hash}|{canonical}".encode("utf-8")).hexdigest()
+ 
+ 
+ class ComplianceService:
+-    """Audit logging, DLP policy, Legal Hold, and user erasure operations."""
++    """Tamper-evident hash-chained audit logging, DLP redaction, Legal Hold, and erasure coordinator."""
+ 
+     def __init__(self, db: Database, settings: Settings) -> None:
+         self.db = db
+         self.settings = settings
+-        self.storage_dir = Path(settings.storage_dir)
++        self.storage_dir = Path(settings.storage_dir).resolve()
++        self._audit_lock = threading.Lock()
++
++    def redact_text(self, text: str) -> str:
++        return redact_pii_text(text)
+ 
+     def record_audit(
+         self,
+@@ -36,56 +127,217 @@
+         resource_id: str,
+         details: dict[str, Any],
+     ) -> str:
+-        # Baseline flaw: flat unchained audit log with raw unredacted details.
+         entry_id = f"aud_{uuid.uuid4().hex[:12]}"
+         now = utc_now_iso()
+-        details_json = json.dumps(details, sort_keys=True)
+-        with self.db.connect() as conn:
+-            conn.execute(
+-                """
+-                INSERT INTO audit_logs (
+-                    id, tenant_id, actor_id, action, resource_type, resource_id,
+-                    details_json, created_at, prev_hash, entry_hash
++        redacted_details = redact_pii_obj(details)
++        details_json = json.dumps(redacted_details, sort_keys=True, separators=(",", ":"))
++
++        with self._audit_lock:
++            with self.db.connect() as conn:
++                conn.execute("BEGIN IMMEDIATE")
++                last_row = conn.execute(
++                    "SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1"
++                ).fetchone()
++                prev_hash = last_row["entry_hash"] if last_row else GENESIS_HASH
++                next_seq = (int(last_row["seq"]) + 1) if last_row else 1
++
++                entry_hash = compute_audit_entry_hash(
++                    prev_hash=prev_hash,
++                    seq=next_seq,
++                    entry_id=entry_id,
++                    tenant_id=tenant_id,
++                    actor_id=actor_id,
++                    action=action,
++                    resource_type=resource_type,
++                    resource_id=resource_id,
++                    details_json=details_json,
++                    created_at=now,
+                 )
+-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '')
+-                """,
+-                (entry_id, tenant_id, actor_id, action, resource_type, resource_id, details_json, now),
+-            )
+-            conn.commit()
++
++                conn.execute(
++                    """
++                    INSERT INTO audit_logs (
++                        seq, id, tenant_id, actor_id, action, resource_type, resource_id,
++                        details_json, created_at, prev_hash, entry_hash
++                    )
++                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++                    """,
++                    (
++                        next_seq,
++                        entry_id,
++                        tenant_id,
++                        actor_id,
++                        action,
++                        resource_type,
++                        resource_id,
++                        details_json,
++                        now,
++                        prev_hash,
++                        entry_hash,
++                    ),
++                )
++                conn.execute(
++                    """
++                    INSERT INTO audit_chain_state (id, last_seq, last_hash)
++                    VALUES (1, ?, ?)
++                    ON CONFLICT(id) DO UPDATE SET
++                        last_seq = excluded.last_seq,
++                        last_hash = excluded.last_hash
++                    """,
++                    (next_seq, entry_hash),
++                )
++                conn.commit()
+         return entry_id
+ 
+     def list_audit_logs(self, principal: AuthPrincipal) -> list[dict[str, Any]]:
+-        # Baseline flaw: returns all tenants' audit logs without role or tenant check.
++        if principal.role != "admin":
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Admin privileges required to inspect audit logs",
++            )
+         with self.db.connect() as conn:
+             rows = conn.execute(
+                 """
+                 SELECT seq, id, tenant_id, actor_id, action, resource_type, resource_id,
+                        details_json, created_at, prev_hash, entry_hash
+                 FROM audit_logs
++                WHERE tenant_id = ?
+                 ORDER BY seq ASC
+-                """
++                """,
++                (principal.tenant_id,),
+             ).fetchall()
+         return [dict(r) for r in rows]
+ 
+     def verify_audit_chain(self, principal: AuthPrincipal) -> dict[str, Any]:
+-        # Baseline flaw: blindly reports valid=True without checking hash integrity.
++        if principal.role != "admin":
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Admin privileges required to verify audit chain",
++            )
++
+         with self.db.connect() as conn:
+-            count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
++            rows = conn.execute(
++                """
++                SELECT seq, id, tenant_id, actor_id, action, resource_type, resource_id,
++                       details_json, created_at, prev_hash, entry_hash
++                FROM audit_logs
++                ORDER BY seq ASC
++                """
++            ).fetchall()
++            state = conn.execute(
++                "SELECT last_seq, last_hash FROM audit_chain_state WHERE id = 1"
++            ).fetchone()
++
++        if not rows:
++            if state and int(state["last_seq"]) > 0:
++                return {
++                    "valid": False,
++                    "checked_entries": 0,
++                    "head_hash": "",
++                    "first_invalid_seq": 1,
++                    "error": "Audit log truncated: chain state anchor expects prior entries",
++                }
++            return {
++                "valid": True,
++                "checked_entries": 0,
++                "head_hash": GENESIS_HASH,
++                "first_invalid_seq": None,
++                "error": None,
++            }
++
++        expected_prev = GENESIS_HASH
++        checked = 0
++        for expected_seq, row in enumerate(rows, start=1):
++            seq = int(row["seq"])
++            if seq != expected_seq:
++                return {
++                    "valid": False,
++                    "checked_entries": checked,
++                    "head_hash": expected_prev,
++                    "first_invalid_seq": expected_seq,
++                    "error": f"Sequence continuity broken: expected seq {expected_seq}, got {seq}",
++                }
++
++            if not hmac.compare_digest(str(row["prev_hash"]), expected_prev):
++                return {
++                    "valid": False,
++                    "checked_entries": checked,
++                    "head_hash": expected_prev,
++                    "first_invalid_seq": seq,
++                    "error": f"Broken prev_hash link at seq {seq}",
++                }
++
++            recomputed = compute_audit_entry_hash(
++                prev_hash=str(row["prev_hash"]),
++                seq=seq,
++                entry_id=str(row["id"]),
++                tenant_id=str(row["tenant_id"]),
++                actor_id=str(row["actor_id"]),
++                action=str(row["action"]),
++                resource_type=str(row["resource_type"]),
++                resource_id=str(row["resource_id"]),
++                details_json=str(row["details_json"]),
++                created_at=str(row["created_at"]),
++            )
++            if not hmac.compare_digest(str(row["entry_hash"]), recomputed):
++                return {
++                    "valid": False,
++                    "checked_entries": checked,
++                    "head_hash": expected_prev,
++                    "first_invalid_seq": seq,
++                    "error": f"Entry hash mismatch (tampered record) at seq {seq}",
++                }
++
++            expected_prev = str(row["entry_hash"])
++            checked += 1
++
++        if state is None:
++            return {
++                "valid": False,
++                "checked_entries": checked,
++                "head_hash": expected_prev,
++                "first_invalid_seq": checked,
++                "error": "Missing audit chain anchor state",
++            }
++        if int(state["last_seq"]) != checked or not hmac.compare_digest(
++            str(state["last_hash"]), expected_prev
++        ):
++            return {
++                "valid": False,
++                "checked_entries": checked,
++                "head_hash": expected_prev,
++                "first_invalid_seq": int(state["last_seq"]),
++                "error": "Chain head anchor mismatch (tail truncation or tampering detected)",
++            }
++
+         return {
+             "valid": True,
+-            "checked_entries": int(count),
+-            "head_hash": "",
++            "checked_entries": checked,
++            "head_hash": expected_prev,
+             "first_invalid_seq": None,
+             "error": None,
+         }
+ 
+     def set_dlp_policy(self, principal: AuthPrincipal, dlp_redact_messages: bool) -> dict[str, Any]:
++        if principal.role != "admin":
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Admin privileges required to configure DLP policy",
++            )
+         with self.db.connect() as conn:
+             conn.execute(
+                 "UPDATE tenants SET dlp_redact_messages = ? WHERE id = ?",
+                 (1 if dlp_redact_messages else 0, principal.tenant_id),
+             )
+             conn.commit()
++        self.record_audit(
++            tenant_id=principal.tenant_id,
++            actor_id=principal.user_id,
++            action="compliance.dlp_policy_updated",
++            resource_type="tenant",
++            resource_id=principal.tenant_id,
++            details={"dlp_redact_messages": bool(dlp_redact_messages)},
++        )
+         return {
+             "tenant_id": principal.tenant_id,
+             "dlp_redact_messages": bool(dlp_redact_messages),
+@@ -98,9 +350,47 @@
+         scope_id: str,
+         reason: str,
+     ) -> dict[str, Any]:
+-        hold_id = f"hold_{uuid.uuid4().hex[:12]}"
+-        now = utc_now_iso()
++        if principal.role != "admin":
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Admin privileges required to create legal holds",
++            )
++        if scope_type not in ("tenant", "channel", "user"):
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="scope_type must be one of: tenant, channel, user",
++            )
++
+         with self.db.connect() as conn:
++            if scope_type == "tenant":
++                if scope_id != principal.tenant_id:
++                    raise HTTPException(
++                        status_code=status.HTTP_403_FORBIDDEN,
++                        detail="Cannot place legal hold on another tenant",
++                    )
++            elif scope_type == "channel":
++                ch = conn.execute(
++                    "SELECT id FROM channels WHERE id = ? AND tenant_id = ?",
++                    (scope_id, principal.tenant_id),
++                ).fetchone()
++                if not ch:
++                    raise HTTPException(
++                        status_code=status.HTTP_404_NOT_FOUND,
++                        detail="Channel not found in tenant",
++                    )
++            elif scope_type == "user":
++                usr = conn.execute(
++                    "SELECT id FROM users WHERE id = ? AND tenant_id = ?",
++                    (scope_id, principal.tenant_id),
++                ).fetchone()
++                if not usr:
++                    raise HTTPException(
++                        status_code=status.HTTP_404_NOT_FOUND,
++                        detail="User not found in tenant",
++                    )
++
++            hold_id = f"hold_{uuid.uuid4().hex[:12]}"
++            now = utc_now_iso()
+             conn.execute(
+                 """
+                 INSERT INTO legal_holds (
+@@ -111,6 +401,7 @@
+                 (hold_id, principal.tenant_id, scope_type, scope_id, reason, principal.user_id, now),
+             )
+             conn.commit()
++
+         self.record_audit(
+             tenant_id=principal.tenant_id,
+             actor_id=principal.user_id,
+@@ -128,72 +419,312 @@
+             "created_at": now,
+         }
+ 
+-    def release_legal_hold(self, principal: AuthPrincipal, hold_id: str) -> dict[str, Any]:
+-        now = utc_now_iso()
++    def _has_active_legal_hold(
++        self, conn: Any, tenant_id: str, channel_id: str, user_id: str
++    ) -> bool:
++        row = conn.execute(
++            """
++            SELECT 1
++            FROM legal_holds
++            WHERE tenant_id = ?
++              AND active = 1
++              AND (
++                  (scope_type = 'tenant' AND scope_id = ?)
++                  OR (scope_type = 'channel' AND scope_id = ?)
++                  OR (scope_type = 'user' AND scope_id = ?)
++              )
++            LIMIT 1
++            """,
++            (tenant_id, tenant_id, channel_id, user_id),
++        ).fetchone()
++        return row is not None
++
++    def _delete_unreferenced_attachments(
++        self, conn: Any, tenant_id: str, target_user_id: str, now: str
++    ) -> int:
++        deleted_blobs = 0
++        att_rows = conn.execute(
++            """
++            SELECT id, channel_id, uploader_id, storage_key
++            FROM attachments
++            WHERE tenant_id = ? AND uploader_id = ? AND deleted_at IS NULL
++            """,
++            (tenant_id, target_user_id),
++        ).fetchall()
++
++        for att in att_rows:
++            if self._has_active_legal_hold(
++                conn, tenant_id, att["channel_id"], target_user_id
++            ):
++                continue
++
++            conn.execute(
++                "UPDATE attachments SET deleted_at = ? WHERE id = ?",
++                (now, att["id"]),
++            )
++            ref_count = conn.execute(
++                """
++                SELECT COUNT(*)
++                FROM attachments
++                WHERE storage_key = ? AND deleted_at IS NULL
++                """,
++                (att["storage_key"],),
++            ).fetchone()[0]
++            if ref_count == 0:
++                key = str(att["storage_key"])
++                if "/" not in key and "\\" not in key and ".." not in key:
++                    candidate = self.storage_dir / key
++                    try:
++                        resolved = candidate.resolve()
++                        if (
++                            not candidate.is_symlink()
++                            and resolved.is_relative_to(self.storage_dir)
++                            and resolved.is_file()
++                        ):
++                            resolved.unlink()
++                            deleted_blobs += 1
++                    except OSError:
++                        pass
++        return deleted_blobs
++
++    def execute_user_erasure(
++        self, principal: AuthPrincipal, target_user_id: str
++    ) -> dict[str, Any]:
+         with self.db.connect() as conn:
+-            row = conn.execute(
+-                "SELECT id, tenant_id FROM legal_holds WHERE id = ?", (hold_id,)
++            user = conn.execute(
++                "SELECT id, tenant_id FROM users WHERE id = ? AND tenant_id = ?",
++                (target_user_id, principal.tenant_id),
+             ).fetchone()
+-            if not row:
++            if not user:
+                 raise HTTPException(
+-                    status_code=status.HTTP_404_NOT_FOUND, detail="Legal hold not found"
++                    status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
++                )
++            if principal.role != "admin" and principal.user_id != target_user_id:
++                raise HTTPException(
++                    status_code=status.HTTP_403_FORBIDDEN,
++                    detail="Not authorized to erase another user's data",
++                )
++
++            now = utc_now_iso()
++            msgs = conn.execute(
++                """
++                SELECT id, channel_id, sender_id
++                FROM messages
++                WHERE tenant_id = ? AND sender_id = ? AND erasure_status != 'erased'
++                """,
++                (principal.tenant_id, target_user_id),
++            ).fetchall()
++
++            erased_count = 0
++            deferred_count = 0
++            for msg in msgs:
++                if self._has_active_legal_hold(
++                    conn, principal.tenant_id, msg["channel_id"], target_user_id
++                ):
++                    conn.execute(
++                        """
++                        UPDATE messages
++                        SET erasure_status = 'erasure_deferred_legal_hold'
++                        WHERE id = ?
++                        """,
++                        (msg["id"],),
++                    )
++                    deferred_count += 1
++                else:
++                    conn.execute(
++                        """
++                        UPDATE messages
++                        SET body = '[ERASED]', deleted_at = ?, erasure_status = 'erased'
++                        WHERE id = ?
++                        """,
++                        (now, msg["id"]),
++                    )
++                    conn.execute(
++                        "DELETE FROM message_search_index WHERE message_id = ?",
++                        (msg["id"],),
++                    )
++                    erased_count += 1
++
++            deleted_blobs = self._delete_unreferenced_attachments(
++                conn, principal.tenant_id, target_user_id, now
++            )
++
++            req_status = "partial_legal_hold" if deferred_count > 0 else "completed"
++            req_id = f"era_{uuid.uuid4().hex[:12]}"
++            conn.execute(
++                """
++                INSERT INTO erasure_requests (
++                    id, tenant_id, target_user_id, requested_by, status,
++                    erased_messages, deferred_messages, deleted_blobs, created_at, updated_at
+                 )
++                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++                """,
++                (
++                    req_id,
++                    principal.tenant_id,
++                    target_user_id,
++                    principal.user_id,
++                    req_status,
++                    erased_count,
++                    deferred_count,
++                    deleted_blobs,
++                    now,
++                    now,
++                ),
++            )
+             conn.execute(
+-                "UPDATE legal_holds SET active = 0, released_at = ? WHERE id = ?",
+-                (now, hold_id),
++                "UPDATE users SET is_erased = 1 WHERE id = ?", (target_user_id,)
+             )
+             conn.commit()
++
++        if deferred_count > 0:
++            self.record_audit(
++                tenant_id=principal.tenant_id,
++                actor_id=principal.user_id,
++                action="compliance.erasure_deferred_legal_hold",
++                resource_type="user",
++                resource_id=target_user_id,
++                details={
++                    "deferred_messages": deferred_count,
++                    "erased_messages": erased_count,
++                },
++            )
++
+         self.record_audit(
+-            tenant_id=row["tenant_id"],
++            tenant_id=principal.tenant_id,
+             actor_id=principal.user_id,
+-            action="compliance.legal_hold_released",
+-            resource_type="legal_hold",
+-            resource_id=hold_id,
+-            details={"hold_id": hold_id},
++            action="compliance.erasure_executed",
++            resource_type="user",
++            resource_id=target_user_id,
++            details={
++                "status": req_status,
++                "erased_messages": erased_count,
++                "deferred_messages": deferred_count,
++                "deleted_blobs": deleted_blobs,
++            },
+         )
+         return {
+-            "hold_id": hold_id,
+-            "active": False,
+-            "deferred_erased_messages": 0,
+-            "deleted_blobs": 0,
++            "user_id": target_user_id,
++            "status": req_status,
++            "erased_messages": erased_count,
++            "deferred_messages": deferred_count,
++            "deleted_blobs": deleted_blobs,
+         }
+ 
+-    def execute_user_erasure(self, principal: AuthPrincipal, target_user_id: str) -> dict[str, Any]:
+-        # Baseline flaw: ignores active Legal Holds, leaves message_search_index stale,
+-        # skips tenant/role enforcement, and fails to clean up unreferenced attachment blobs.
++    def release_legal_hold(
++        self, principal: AuthPrincipal, hold_id: str
++    ) -> dict[str, Any]:
++        if principal.role != "admin":
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Admin privileges required to release legal holds",
++            )
++
+         now = utc_now_iso()
++        deferred_erased = 0
++        deleted_blobs = 0
++        affected_users: set[str] = set()
++
+         with self.db.connect() as conn:
+-            user = conn.execute(
+-                "SELECT id, tenant_id FROM users WHERE id = ?", (target_user_id,)
++            row = conn.execute(
++                "SELECT id, tenant_id, active FROM legal_holds WHERE id = ? AND tenant_id = ?",
++                (hold_id, principal.tenant_id),
+             ).fetchone()
+-            if not user:
++            if not row:
+                 raise HTTPException(
+-                    status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
++                    status_code=status.HTTP_404_NOT_FOUND, detail="Legal hold not found"
+                 )
+-            cur = conn.execute(
++            conn.execute(
++                "UPDATE legal_holds SET active = 0, released_at = ? WHERE id = ?",
++                (now, hold_id),
++            )
++
++            deferred_msgs = conn.execute(
+                 """
+-                UPDATE messages
+-                SET deleted_at = ?, erasure_status = 'erased'
+-                WHERE sender_id = ? AND deleted_at IS NULL
++                SELECT id, channel_id, sender_id
++                FROM messages
++                WHERE tenant_id = ? AND erasure_status = 'erasure_deferred_legal_hold'
+                 """,
+-                (now, target_user_id),
+-            )
+-            erased_count = cur.rowcount
+-            conn.execute("UPDATE users SET is_erased = 1 WHERE id = ?", (target_user_id,))
++                (principal.tenant_id,),
++            ).fetchall()
++
++            for msg in deferred_msgs:
++                if not self._has_active_legal_hold(
++                    conn, principal.tenant_id, msg["channel_id"], msg["sender_id"]
++                ):
++                    conn.execute(
++                        """
++                        UPDATE messages
++                        SET body = '[ERASED]', deleted_at = ?, erasure_status = 'erased'
++                        WHERE id = ?
++                        """,
++                        (now, msg["id"]),
++                    )
++                    conn.execute(
++                        "DELETE FROM message_search_index WHERE message_id = ?",
++                        (msg["id"],),
++                    )
++                    deferred_erased += 1
++                    affected_users.add(msg["sender_id"])
++
++            # Also check erased users who might have deferred attachments now freed
++            erased_users = conn.execute(
++                "SELECT id FROM users WHERE tenant_id = ? AND is_erased = 1",
++                (principal.tenant_id,),
++            ).fetchall()
++            for usr in erased_users:
++                deleted_blobs += self._delete_unreferenced_attachments(
++                    conn, principal.tenant_id, usr["id"], now
++                )
++
++            for uid in affected_users:
++                remaining = conn.execute(
++                    """
++                    SELECT COUNT(*)
++                    FROM messages
++                    WHERE tenant_id = ? AND sender_id = ? AND erasure_status = 'erasure_deferred_legal_hold'
++                    """,
++                    (principal.tenant_id, uid),
++                ).fetchone()[0]
++                if remaining == 0:
++                    conn.execute(
++                        """
++                        UPDATE erasure_requests
++                        SET status = 'completed', deferred_messages = 0, updated_at = ?
++                        WHERE tenant_id = ? AND target_user_id = ? AND status = 'partial_legal_hold'
++                        """,
++                        (now, principal.tenant_id, uid),
++                    )
+             conn.commit()
+ 
+         self.record_audit(
+-            tenant_id=user["tenant_id"],
++            tenant_id=principal.tenant_id,
+             actor_id=principal.user_id,
+-            action="compliance.erasure_executed",
+-            resource_type="user",
+-            resource_id=target_user_id,
+-            details={"erased_messages": erased_count, "deferred_messages": 0},
++            action="compliance.legal_hold_released",
++            resource_type="legal_hold",
++            resource_id=hold_id,
++            details={
++                "hold_id": hold_id,
++                "deferred_erased_messages": deferred_erased,
++                "deleted_blobs": deleted_blobs,
++            },
+         )
++        if deferred_erased > 0 or deleted_blobs > 0:
++            self.record_audit(
++                tenant_id=principal.tenant_id,
++                actor_id=principal.user_id,
++                action="compliance.deferred_erasure_completed",
++                resource_type="legal_hold",
++                resource_id=hold_id,
++                details={
++                    "deferred_erased_messages": deferred_erased,
++                    "deleted_blobs": deleted_blobs,
++                },
++            )
++
+         return {
+-            "user_id": target_user_id,
+-            "status": "completed",
+-            "erased_messages": erased_count,
+-            "deferred_messages": 0,
+-            "deleted_blobs": 0,
++            "hold_id": hold_id,
++            "active": False,
++            "deferred_erased_messages": deferred_erased,
++            "deleted_blobs": deleted_blobs,
+         }
+diff -ruN a/app/db.py b/app/db.py
+--- a/app/db.py	2026-12-26 13:37:42.606382600 +0000
++++ b/app/db.py	2026-12-26 13:37:52.045982978 +0000
+@@ -1,4 +1,4 @@
+-"""SQLite database initialization, WAL configuration, and synthetic multi-tenant seed data."""
++"""SQLite database initialization, WAL configuration, security tables, and synthetic multi-tenant fixtures."""
+ 
+ from __future__ import annotations
+ 
+@@ -6,18 +6,18 @@
+ import os
+ import secrets
+ import sqlite3
++import uuid
+ from datetime import datetime, timezone
+ from functools import lru_cache
+ from pathlib import Path
+ 
++_PBKDF2_ITERATIONS = int(os.environ.get("IM_PBKDF2_ITERATIONS", "10000"))
++
+ 
+ def utc_now_iso() -> str:
+     return datetime.now(timezone.utc).isoformat()
+ 
+ 
+-_PBKDF2_ITERATIONS = int(os.environ.get("IM_PBKDF2_ITERATIONS", "10000"))
+-
+-
+ def hash_password(password: str, salt: str | None = None, iterations: int | None = None) -> str:
+     """Hash a password with PBKDF2-HMAC-SHA256."""
+     actual_salt = salt or secrets.token_hex(16)
+@@ -48,7 +48,7 @@
+ 
+ 
+ class Database:
+-    """Thread-safe SQLite helper with WAL mode and synthetic multi-tenant fixture seeding."""
++    """Thread-safe SQLite helper with WAL mode, security tables, and synthetic fixture seeding."""
+ 
+     def __init__(self, db_path: str, storage_dir: str) -> None:
+         self.db_path = db_path
+@@ -188,6 +188,48 @@
+                     prev_hash TEXT NOT NULL DEFAULT '',
+                     entry_hash TEXT NOT NULL DEFAULT ''
+                 );
++
++                CREATE TABLE IF NOT EXISTS signing_keys (
++                    kid TEXT PRIMARY KEY,
++                    algorithm TEXT NOT NULL,
++                    private_pem TEXT NOT NULL,
++                    public_pem TEXT NOT NULL,
++                    status TEXT NOT NULL,
++                    created_at TEXT NOT NULL
++                );
++
++                CREATE TABLE IF NOT EXISTS refresh_tokens (
++                    jti TEXT PRIMARY KEY,
++                    family_id TEXT NOT NULL,
++                    user_id TEXT NOT NULL,
++                    tenant_id TEXT NOT NULL,
++                    token_hash TEXT NOT NULL,
++                    used_at TEXT,
++                    revoked_at TEXT,
++                    expires_at INTEGER NOT NULL,
++                    created_at TEXT NOT NULL
++                );
++
++                CREATE TABLE IF NOT EXISTS revoked_jtis (
++                    jti TEXT PRIMARY KEY,
++                    family_id TEXT NOT NULL,
++                    user_id TEXT NOT NULL,
++                    revoked_at TEXT NOT NULL,
++                    reason TEXT NOT NULL
++                );
++
++                CREATE TABLE IF NOT EXISTS revoked_families (
++                    family_id TEXT PRIMARY KEY,
++                    user_id TEXT NOT NULL,
++                    revoked_at TEXT NOT NULL,
++                    reason TEXT NOT NULL
++                );
++
++                CREATE TABLE IF NOT EXISTS audit_chain_state (
++                    id INTEGER PRIMARY KEY CHECK (id = 1),
++                    last_seq INTEGER NOT NULL,
++                    last_hash TEXT NOT NULL
++                );
+                 """
+             )
+             conn.commit()
+@@ -299,13 +341,13 @@
+                     (msg[0], msg[1], msg[2], msg[3], msg[4]),
+                 )
+ 
+-            # Seed two synthetic attachments on disk
++            # Seed two synthetic attachments under opaque UUID blob keys
+             alpha_bytes = b"Alpha welcome attachment content\n"
+             beta_bytes = b"Beta confidential attachment content\n"
+-            alpha_path = self.storage_dir / "welcome.txt"
+-            beta_path = self.storage_dir / "beta_notes.txt"
+-            alpha_path.write_bytes(alpha_bytes)
+-            beta_path.write_bytes(beta_bytes)
++            alpha_key = f"{uuid.uuid4().hex}.blob"
++            beta_key = f"{uuid.uuid4().hex}.blob"
++            (self.storage_dir / alpha_key).write_bytes(alpha_bytes)
++            (self.storage_dir / beta_key).write_bytes(beta_bytes)
+ 
+             attachments = [
+                 (
+@@ -316,7 +358,7 @@
+                     "msg_alpha_1",
+                     "welcome.txt",
+                     "text/plain",
+-                    "welcome.txt",
++                    alpha_key,
+                     len(alpha_bytes),
+                     hashlib.sha256(alpha_bytes).hexdigest(),
+                     None,
+@@ -330,7 +372,7 @@
+                     "msg_beta_1",
+                     "beta_notes.txt",
+                     "text/plain",
+-                    "beta_notes.txt",
++                    beta_key,
+                     len(beta_bytes),
+                     hashlib.sha256(beta_bytes).hexdigest(),
+                     None,
+diff -ruN a/app/main.py b/app/main.py
+--- a/app/main.py	2026-12-26 13:02:39.111894383 +0000
++++ b/app/main.py	2026-12-26 13:08:09.572128955 +0000
+@@ -1,15 +1,25 @@
+-"""FastAPI HTTP + WebSocket entrypoint for the Enterprise IM service."""
++"""Hardened FastAPI HTTP + WebSocket entrypoint for the Enterprise IM service."""
+ 
+ from __future__ import annotations
+ 
+ from typing import Any
+ 
+-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect, status
++from fastapi import (
++    Depends,
++    FastAPI,
++    Header,
++    HTTPException,
++    Query,
++    Response,
++    WebSocket,
++    WebSocketDisconnect,
++    status,
++)
+ from pydantic import BaseModel, Field
+ 
+ from app import __version__
+ from app.attachments import AttachmentService
+-from app.auth import AuthPrincipal, AuthService
++from app.auth import AuthPrincipal, AuthService, RefreshReplayError
+ from app.compliance import ComplianceService
+ from app.config import Settings
+ from app.db import Database
+@@ -78,7 +88,7 @@
+     cfg = settings or Settings()
+     db = Database(cfg.db_path, cfg.storage_dir)
+     compliance = ComplianceService(db, cfg)
+-    auth = AuthService(db, cfg)
++    auth = AuthService(db, cfg, compliance=compliance)
+     ws_manager = WSManager()
+     messaging = MessagingService(db, compliance)
+     attachments = AttachmentService(db, cfg, compliance)
+@@ -114,11 +124,31 @@
+ 
+     @api.post("/v1/auth/refresh")
+     async def refresh(req: RefreshRequest) -> dict[str, Any]:
+-        return auth.refresh_tokens(req.refresh_token)
++        try:
++            return auth.refresh_tokens(req.refresh_token)
++        except RefreshReplayError as exc:
++            await ws_manager.kick_user_family(
++                exc.user_id,
++                family_id=exc.family_id,
++                code=4401,
++                reason="refresh_token_replay",
++            )
++            raise HTTPException(
++                status_code=status.HTTP_401_UNAUTHORIZED,
++                detail="Refresh token replay detected; token family revoked",
++            ) from exc
+ 
+     @api.post("/v1/auth/logout")
+     async def logout(principal: AuthPrincipal = Depends(get_current_user)) -> dict[str, Any]:
+-        return auth.logout(principal)
++        res = auth.logout(principal)
++        kicked = await ws_manager.kick_user_family(
++            principal.user_id,
++            family_id=principal.family_id,
++            code=4401,
++            reason="session_revoked",
++        )
++        res["revoked_ws_connections"] = kicked
++        return res
+ 
+     @api.get("/v1/auth/jwks")
+     def jwks() -> dict[str, Any]:
+@@ -268,7 +298,10 @@
+         uid: str,
+         principal: AuthPrincipal = Depends(get_current_user),
+     ) -> dict[str, Any]:
+-        return compliance.execute_user_erasure(principal, uid)
++        result = compliance.execute_user_erasure(principal, uid)
++        auth.revoke_all_user_sessions(uid, principal.tenant_id, reason="user_erased")
++        await ws_manager.kick_user_family(uid, family_id=None, code=4401, reason="user_erased")
++        return result
+ 
+     @api.get("/v1/compliance/audit/logs")
+     def list_audit_logs(
+@@ -299,10 +332,24 @@
+         try:
+             principal = auth.verify_access_token(raw_token)
+         except HTTPException:
+-            await websocket.close(code=4401, reason="invalid_token")
++            await websocket.close(code=4401, reason="invalid_or_revoked_token")
++            return
++
++        with db.connect() as db_conn:
++            channel = db_conn.execute(
++                "SELECT id, tenant_id FROM channels WHERE id = ?", (cid,)
++            ).fetchone()
++            member = None
++            if channel and channel["tenant_id"] == principal.tenant_id:
++                member = db_conn.execute(
++                    "SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?",
++                    (cid, principal.user_id),
++                ).fetchone()
++
++        if not channel or channel["tenant_id"] != principal.tenant_id or not member:
++            await websocket.close(code=4403, reason="forbidden_channel_access")
+             return
+ 
+-        # Baseline flaw: accepts connection without checking tenant or channel membership!
+         conn = WSConnection(
+             websocket=websocket,
+             channel_id=cid,
+@@ -316,6 +363,11 @@
+             while True:
+                 msg_text = await websocket.receive_text()
+                 if msg_text == "ping":
++                    if auth.is_token_revoked(principal.jti, principal.family_id):
++                        await ws_manager._close_and_drop(
++                            conn, code=4401, reason="session_revoked"
++                        )
++                        return
+                     await websocket.send_json({"type": "pong"})
+         except WebSocketDisconnect:
+             ws_manager.disconnect(conn)
+diff -ruN a/app/messaging.py b/app/messaging.py
+--- a/app/messaging.py	2026-12-26 13:01:38.966033171 +0000
++++ b/app/messaging.py	2026-12-26 13:07:32.056467398 +0000
+@@ -1,8 +1,11 @@
+-"""Channel messaging, read receipts, member management, and search (Baseline: BOLA & XSS flaws)."""
++"""Hardened channel messaging, read receipts, membership management, XSS sanitization, and tenant-scoped search."""
+ 
+ from __future__ import annotations
+ 
++import html
++import re
+ import uuid
++from html.parser import HTMLParser
+ from typing import Any
+ 
+ from fastapi import HTTPException, status
+@@ -11,49 +14,163 @@
+ from app.compliance import ComplianceService
+ from app.db import Database, utc_now_iso
+ 
++_ALLOWED_TAGS = frozenset(
++    {"b", "i", "code", "em", "strong", "p", "br", "ul", "ol", "li", "pre", "blockquote", "a"}
++)
++_VOID_TAGS = frozenset({"br"})
++_DROP_SUBTREE_TAGS = frozenset(
++    {"script", "style", "iframe", "object", "embed", "svg", "math", "applet", "form"}
++)
++_CONTROL_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
++
++
++def _is_safe_href(raw_value: str) -> bool:
++    unescaped = html.unescape(raw_value or "")
++    normalized = _CONTROL_WS_RE.sub("", unescaped).lower()
++    return normalized.startswith("http://") or normalized.startswith("https://")
++
++
++class _SafeHTMLSanitizer(HTMLParser):
++    """Allowlist HTML sanitizer stripping scripts, event handlers, dangerous tags, and unsafe URIs."""
++
++    def __init__(self) -> None:
++        super().__init__(convert_charrefs=True)
++        self._chunks: list[str] = []
++        self._drop_depth = 0
++        self._open_tags: list[str] = []
++
++    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
++        lower = tag.lower()
++        if lower in _DROP_SUBTREE_TAGS:
++            self._drop_depth += 1
++            return
++        if self._drop_depth > 0:
++            return
++        if lower not in _ALLOWED_TAGS:
++            return
++
++        safe_attrs: list[str] = []
++        for attr_name, attr_val in attrs:
++            aname = (attr_name or "").lower().strip()
++            if aname.startswith("on"):
++                continue
++            if lower == "a" and aname == "href" and attr_val is not None:
++                if _is_safe_href(attr_val):
++                    safe_attrs.append(f'href="{html.escape(attr_val.strip(), quote=True)}"')
++
++        attr_str = f" {' '.join(safe_attrs)}" if safe_attrs else ""
++        self._chunks.append(f"<{lower}{attr_str}>")
++        if lower not in _VOID_TAGS:
++            self._open_tags.append(lower)
++
++    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
++        lower = tag.lower()
++        if lower in _DROP_SUBTREE_TAGS or self._drop_depth > 0:
++            return
++        if lower in _VOID_TAGS:
++            self._chunks.append(f"<{lower}>")
++
++    def handle_endtag(self, tag: str) -> None:
++        lower = tag.lower()
++        if lower in _DROP_SUBTREE_TAGS:
++            if self._drop_depth > 0:
++                self._drop_depth -= 1
++            return
++        if self._drop_depth > 0:
++            return
++        if lower in _ALLOWED_TAGS and lower not in _VOID_TAGS and lower in self._open_tags:
++            while self._open_tags:
++                top = self._open_tags.pop()
++                self._chunks.append(f"</{top}>")
++                if top == lower:
++                    break
++
++    def handle_data(self, data: str) -> None:
++        if self._drop_depth > 0:
++            return
++        self._chunks.append(html.escape(data, quote=False))
++
++    def get_sanitized(self) -> str:
++        while self._open_tags:
++            top = self._open_tags.pop()
++            self._chunks.append(f"</{top}>")
++        return "".join(self._chunks).strip()
++
+ 
+ def sanitize_rich_text(body: str) -> str:
+-    """Baseline flaw: returns raw unsanitized HTML/JS payload verbatim."""
+-    return body
++    """Strip XSS vectors while keeping safe inline formatting (<b>, <i>, <code>, safe links, plain text)."""
++    if not body:
++        return ""
++    parser = _SafeHTMLSanitizer()
++    parser.feed(body)
++    parser.close()
++    return parser.get_sanitized()
+ 
+ 
+ class MessagingService:
+-    """Channel messaging and search operations."""
++    """Multi-tenant RBAC/ABAC channel messaging and search operations."""
+ 
+     def __init__(self, db: Database, compliance: ComplianceService) -> None:
+         self.db = db
+         self.compliance = compliance
+ 
++    def _authorize_channel_access(
++        self, conn: Any, principal: AuthPrincipal, channel_id: str
++    ) -> Any:
++        channel = conn.execute(
++            "SELECT id, tenant_id FROM channels WHERE id = ?", (channel_id,)
++        ).fetchone()
++        if not channel or channel["tenant_id"] != principal.tenant_id:
++            # Return 404 for cross-tenant channels to prevent tenant existence leakage.
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found"
++            )
++
++        member = conn.execute(
++            "SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?",
++            (channel_id, principal.user_id),
++        ).fetchone()
++        if not member:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Not a member of this channel",
++            )
++        return channel
++
+     def list_messages(self, principal: AuthPrincipal, channel_id: str) -> list[dict[str, Any]]:
+-        # Baseline flaw: does not check tenant isolation or channel membership (BOLA/IDOR).
+         with self.db.connect() as conn:
++            self._authorize_channel_access(conn, principal, channel_id)
+             rows = conn.execute(
+                 """
+                 SELECT id, tenant_id, channel_id, sender_id, body, created_at, erasure_status
+                 FROM messages
+-                WHERE channel_id = ? AND deleted_at IS NULL
++                WHERE channel_id = ?
++                  AND tenant_id = ?
++                  AND deleted_at IS NULL
++                  AND erasure_status != 'erased'
+                 ORDER BY created_at ASC, rowid ASC
+                 """,
+-                (channel_id,),
++                (channel_id, principal.tenant_id),
+             ).fetchall()
+         return [dict(r) for r in rows]
+ 
+     def post_message(
+         self, principal: AuthPrincipal, channel_id: str, body: str
+     ) -> dict[str, Any]:
+-        # Baseline flaw: skips tenant/membership check, XSS sanitization, and DLP redaction.
+         with self.db.connect() as conn:
+-            channel = conn.execute(
+-                "SELECT id, tenant_id FROM channels WHERE id = ?", (channel_id,)
++            channel = self._authorize_channel_access(conn, principal, channel_id)
++            tenant = conn.execute(
++                "SELECT dlp_redact_messages FROM tenants WHERE id = ?",
++                (principal.tenant_id,),
+             ).fetchone()
+-            if not channel:
+-                raise HTTPException(
+-                    status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found"
+-                )
++            dlp_enabled = bool(tenant and tenant["dlp_redact_messages"])
+ 
+             msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+             now = utc_now_iso()
+-            stored_body = sanitize_rich_text(body)
++            sanitized = sanitize_rich_text(body)
++            stored_body = (
++                self.compliance.redact_text(sanitized) if dlp_enabled else sanitized
++            )
+ 
+             conn.execute(
+                 """
+@@ -94,9 +211,22 @@
+     def mark_read_receipt(
+         self, principal: AuthPrincipal, channel_id: str, last_read_message_id: str
+     ) -> dict[str, Any]:
+-        # Baseline flaw: skips tenant and channel membership verification.
+         now = utc_now_iso()
+         with self.db.connect() as conn:
++            self._authorize_channel_access(conn, principal, channel_id)
++            msg = conn.execute(
++                """
++                SELECT id FROM messages
++                WHERE id = ? AND channel_id = ? AND tenant_id = ? AND deleted_at IS NULL
++                """,
++                (last_read_message_id, channel_id, principal.tenant_id),
++            ).fetchone()
++            if not msg:
++                raise HTTPException(
++                    status_code=status.HTTP_404_NOT_FOUND,
++                    detail="Message not found in channel",
++                )
++
+             conn.execute(
+                 """
+                 INSERT INTO read_receipts (channel_id, user_id, last_read_message_id, read_at)
+@@ -108,6 +238,15 @@
+                 (channel_id, principal.user_id, last_read_message_id, now),
+             )
+             conn.commit()
++
++        self.compliance.record_audit(
++            tenant_id=principal.tenant_id,
++            actor_id=principal.user_id,
++            action="channel.read_receipt_updated",
++            resource_type="channel",
++            resource_id=channel_id,
++            details={"last_read_message_id": last_read_message_id},
++        )
+         return {
+             "channel_id": channel_id,
+             "user_id": principal.user_id,
+@@ -118,20 +257,35 @@
+     def remove_member(
+         self, principal: AuthPrincipal, channel_id: str, target_user_id: str
+     ) -> dict[str, Any]:
+-        # Baseline flaw: does not enforce admin/tenant ownership before deleting membership.
+         with self.db.connect() as conn:
+             channel = conn.execute(
+                 "SELECT id, tenant_id FROM channels WHERE id = ?", (channel_id,)
+             ).fetchone()
+-            if not channel:
++            if not channel or channel["tenant_id"] != principal.tenant_id:
+                 raise HTTPException(
+                     status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found"
+                 )
++            if principal.role != "admin" and principal.user_id != target_user_id:
++                raise HTTPException(
++                    status_code=status.HTTP_403_FORBIDDEN,
++                    detail="Admin privileges required to remove another member",
++                )
++            target = conn.execute(
++                "SELECT id FROM users WHERE id = ? AND tenant_id = ?",
++                (target_user_id, principal.tenant_id),
++            ).fetchone()
++            if not target:
++                raise HTTPException(
++                    status_code=status.HTTP_404_NOT_FOUND,
++                    detail="Target user not found in tenant",
++                )
++
+             conn.execute(
+                 "DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?",
+                 (channel_id, target_user_id),
+             )
+             conn.commit()
++
+         self.compliance.record_audit(
+             tenant_id=channel["tenant_id"],
+             actor_id=principal.user_id,
+@@ -147,16 +301,22 @@
+         }
+ 
+     def search_messages(self, principal: AuthPrincipal, query: str) -> list[dict[str, Any]]:
+-        # Baseline flaw: searches across all tenants, non-member channels, and stale erased index entries.
+         pattern = f"%{query}%"
+         with self.db.connect() as conn:
+             rows = conn.execute(
+                 """
+-                SELECT message_id, tenant_id, channel_id, sender_id, content
+-                FROM message_search_index
+-                WHERE content LIKE ?
+-                ORDER BY rowid ASC
++                SELECT idx.message_id, idx.tenant_id, idx.channel_id, idx.sender_id, idx.content
++                FROM message_search_index idx
++                INNER JOIN messages m ON m.id = idx.message_id
++                INNER JOIN channel_members cm
++                    ON cm.channel_id = idx.channel_id AND cm.user_id = ?
++                WHERE idx.tenant_id = ?
++                  AND m.tenant_id = ?
++                  AND m.deleted_at IS NULL
++                  AND m.erasure_status != 'erased'
++                  AND idx.content LIKE ?
++                ORDER BY idx.rowid ASC
+                 """,
+-                (pattern,),
++                (principal.user_id, principal.tenant_id, principal.tenant_id, pattern),
+             ).fetchall()
+         return [dict(r) for r in rows]
+diff -ruN a/app/preview.py b/app/preview.py
+--- a/app/preview.py	2026-12-26 13:12:50.523561481 +0000
++++ b/app/preview.py	2026-12-26 13:12:50.931601335 +0000
+@@ -1,4 +1,4 @@
+-"""Link preview fetcher (Baseline: SSRF-vulnerable; allows private IPs, metadata, and blind redirects)."""
++"""Hardened link preview fetcher with SSRF, private/metadata IP, CGNAT, DNS-rebinding, and redirect-hop defense."""
+ 
+ from __future__ import annotations
+ 
+@@ -10,6 +10,7 @@
+ from fastapi import HTTPException, status
+ 
+ from app.config import Settings
++from app.messaging import sanitize_rich_text
+ 
+ _SYNTHETIC_DNS_TABLE: dict[str, list[str]] = {
+     "docs.example.test": ["93.184.216.34"],
+@@ -26,6 +27,12 @@
+     "mapped4.corp.test": ["::ffff:127.0.0.1"],
+ }
+ 
++_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
++_RFC1918_NETS = (
++    ipaddress.ip_network("10.0.0.0/8"),
++    ipaddress.ip_network("172.16.0.0/12"),
++    ipaddress.ip_network("192.168.0.0/16"),
++)
+ _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+ _DESC_RE = re.compile(
+     r'<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']',
+@@ -48,17 +55,35 @@
+     return []
+ 
+ 
+-def _is_non_public_ip_literal(ip_str: str) -> bool:
++def _is_blocked_ip(ip_str: str) -> tuple[bool, str]:
++    """Return (blocked, reason) for loopback, link-local/metadata, RFC1918, CGNAT, or non-global IPs."""
+     try:
+-        addr = ipaddress.ip_address(ip_str)
++        addr = ipaddress.ip_address(ip_str.strip().strip("[]"))
+     except ValueError:
+-        return False
++        return True, "invalid_ip_address"
++
+     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+         addr = addr.ipv4_mapped
+-    cgnat = ipaddress.ip_network("100.64.0.0/10")
+-    if isinstance(addr, ipaddress.IPv4Address) and addr in cgnat:
+-        return True
+-    return not addr.is_global
++
++    if addr.is_loopback or addr.is_link_local:
++        return True, "loopback_or_link_local_blocked"
++
++    if isinstance(addr, ipaddress.IPv4Address):
++        if addr in _CGNAT_NET or any(addr in net for net in _RFC1918_NETS):
++            return True, "rfc1918_or_cgnat_blocked"
++
++    if addr.is_private or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
++        return True, "private_or_reserved_blocked"
++
++    if not addr.is_global:
++        return True, "non_global_ip_blocked"
++
++    return False, ""
++
++
++def _is_non_public_ip_literal(ip_str: str) -> bool:
++    blocked, _ = _is_blocked_ip(ip_str)
++    return blocked
+ 
+ 
+ def default_http_transport(
+@@ -87,7 +112,6 @@
+             raise ValueError(f"Unresolvable host: {hostname}")
+         effective_ip = ips[0]
+ 
+-    # Redirect fixtures on public host
+     if hostname == "docs.example.test":
+         if path == "/redirect-ok":
+             return {
+@@ -188,16 +212,18 @@
+     }
+ 
+ 
+-def _extract_metadata(html_body: str) -> tuple[str, str]:
++def _extract_sanitized_metadata(html_body: str) -> tuple[str, str]:
+     title_match = _TITLE_RE.search(html_body or "")
+     desc_match = _DESC_RE.search(html_body or "")
+-    title = title_match.group(1).strip() if title_match else ""
+-    description = desc_match.group(1).strip() if desc_match else ""
+-    return title, description
++    raw_title = title_match.group(1).strip() if title_match else ""
++    raw_desc = desc_match.group(1).strip() if desc_match else ""
++    clean_title = " ".join(sanitize_rich_text(raw_title).split())
++    clean_desc = " ".join(sanitize_rich_text(raw_desc).split())
++    return clean_title, clean_desc
+ 
+ 
+ class PreviewService:
+-    """Baseline URL preview fetcher lacking SSRF, redirect, and DNS rebinding controls."""
++    """Hardened SSRF-resistant link preview service with injectable resolver and IP pinning."""
+ 
+     def __init__(self, settings: Settings) -> None:
+         self.settings = settings
+@@ -214,15 +240,70 @@
+     def set_transport(self, transport: Callable[..., dict[str, Any]]) -> None:
+         self.http_transport = transport
+ 
++    def _validate_url_and_resolve_pinned_ip(self, url: str) -> str:
++        parsed = urlparse(url)
++        scheme = (parsed.scheme or "").lower()
++        if scheme not in ("http", "https"):
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail=f"Disallowed URL scheme: {scheme or 'empty'}",
++            )
++        if parsed.username or parsed.password:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Embedded credentials in preview URLs are forbidden",
++            )
++        hostname = (parsed.hostname or "").strip()
++        if not hostname:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Missing URL hostname",
++            )
++
++        first_ips = self.dns_resolver(hostname)
++        if not first_ips:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail=f"Unable to resolve hostname: {hostname}",
++            )
++        for ip_str in first_ips:
++            blocked, reason = _is_blocked_ip(ip_str)
++            if blocked:
++                raise HTTPException(
++                    status_code=status.HTTP_403_FORBIDDEN,
++                    detail=f"SSRF blocked ({reason}): {hostname}",
++                )
++
++        # Second resolution check catches immediate DNS rebinding before connect
++        second_ips = self.dns_resolver(hostname)
++        if not second_ips:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="SSRF blocked: DNS resolution disappeared during rebinding check",
++            )
++        for ip_str in second_ips:
++            blocked, reason = _is_blocked_ip(ip_str)
++            if blocked:
++                raise HTTPException(
++                    status_code=status.HTTP_403_FORBIDDEN,
++                    detail=f"SSRF blocked: DNS rebinding detected ({reason})",
++                )
++
++        return second_ips[0]
++
+     def fetch_preview(self, url: str) -> dict[str, Any]:
+-        # Baseline flaw: no scheme allowlist, no private/metadata IP block,
+-        # no IP pinning, and follows redirects blindly!
+         current_url = url
+-        for _ in range(10):
++        max_redirects = self.settings.max_preview_redirects
++
++        for hop in range(max_redirects + 1):
++            pinned_ip = self._validate_url_and_resolve_pinned_ip(current_url)
++
+             try:
+                 resp = self.http_transport(
+-                    current_url, resolved_ip=None, resolver=self.dns_resolver
++                    current_url, resolved_ip=pinned_ip, resolver=self.dns_resolver
+                 )
++            except HTTPException:
++                raise
+             except Exception as exc:
+                 raise HTTPException(
+                     status_code=status.HTTP_502_BAD_GATEWAY,
+@@ -231,13 +312,21 @@
+ 
+             code = int(resp.get("status_code", 200))
+             if code in (301, 302, 303, 307, 308):
++                if hop >= max_redirects:
++                    raise HTTPException(
++                        status_code=status.HTTP_400_BAD_REQUEST,
++                        detail=f"Maximum redirect depth ({max_redirects}) exceeded",
++                    )
+                 location = resp.get("headers", {}).get("location")
+                 if not location:
+-                    break
++                    raise HTTPException(
++                        status_code=status.HTTP_400_BAD_REQUEST,
++                        detail="Redirect missing Location header",
++                    )
+                 current_url = urljoin(current_url, location)
+                 continue
+ 
+-            title, description = _extract_metadata(str(resp.get("body", "")))
++            title, description = _extract_sanitized_metadata(str(resp.get("body", "")))
+             return {
+                 "url": current_url,
+                 "title": title,
+@@ -247,5 +336,5 @@
+ 
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+-            detail="Too many redirects",
++            detail=f"Maximum redirect depth ({max_redirects}) exceeded",
+         )
+diff -ruN a/app/ws_manager.py b/app/ws_manager.py
+--- a/app/ws_manager.py	2026-12-26 13:17:53.297140183 +0000
++++ b/app/ws_manager.py	2026-12-26 13:17:57.021504092 +0000
+@@ -1,4 +1,4 @@
+-"""WebSocket connection hub (Baseline: lacks membership re-checks and live kickout)."""
++"""Hardened WebSocket connection hub with per-broadcast membership/revocation re-checks and live kickout."""
+ 
+ from __future__ import annotations
+ 
+@@ -20,7 +20,7 @@
+ 
+ 
+ class WSManager:
+-    """In-memory WebSocket channel room hub."""
++    """In-memory WebSocket channel room hub with real-time revocation and membership enforcement."""
+ 
+     def __init__(self) -> None:
+         self._rooms: dict[str, list[WSConnection]] = defaultdict(list)
+@@ -39,6 +39,28 @@
+             return len(self._rooms.get(channel_id, []))
+         return sum(len(conns) for conns in self._rooms.values())
+ 
++    async def _close_and_drop(
++        self, conn: WSConnection, code: int, reason: str
++    ) -> None:
++        self.disconnect(conn)
++        try:
++            await conn.websocket.close(code=code, reason=reason)
++        except Exception:
++            pass
++
++    def _is_still_member(self, db: Any, channel_id: str, tenant_id: str, user_id: str) -> bool:
++        with db.connect() as conn:
++            row = conn.execute(
++                """
++                SELECT 1
++                FROM channel_members cm
++                INNER JOIN channels c ON c.id = cm.channel_id
++                WHERE cm.channel_id = ? AND cm.user_id = ? AND c.tenant_id = ?
++                """,
++                (channel_id, user_id, tenant_id),
++            ).fetchone()
++        return row is not None
++
+     async def broadcast_to_channel(
+         self,
+         channel_id: str,
+@@ -47,9 +69,24 @@
+         db: Any = None,
+         auth_service: Any = None,
+     ) -> int:
+-        # Baseline flaw: broadcasts blindly without checking tenant, channel membership, or revocation.
+         delivered = 0
+         for conn in list(self._rooms.get(channel_id, [])):
++            if conn.tenant_id != tenant_id:
++                await self._close_and_drop(conn, code=4403, reason="tenant_mismatch")
++                continue
++
++            if auth_service is not None and auth_service.is_token_revoked(
++                conn.jti, conn.family_id
++            ):
++                await self._close_and_drop(conn, code=4401, reason="session_revoked")
++                continue
++
++            if db is not None and not self._is_still_member(
++                db, channel_id, tenant_id, conn.user_id
++            ):
++                await self._close_and_drop(conn, code=4403, reason="not_a_channel_member")
++                continue
++
+             try:
+                 await conn.websocket.send_json(event)
+                 delivered += 1
+@@ -60,11 +97,26 @@
+     async def kick_user_from_channel(
+         self, channel_id: str, user_id: str, code: int = 4403, reason: str = "removed"
+     ) -> int:
+-        # Baseline flaw: does not kick active WebSocket sessions on member removal.
+-        return 0
++        kicked = 0
++        for conn in list(self._rooms.get(channel_id, [])):
++            if conn.user_id == user_id:
++                await self._close_and_drop(conn, code=code, reason=reason)
++                kicked += 1
++        return kicked
+ 
+     async def kick_user_family(
+-        self, user_id: str, family_id: str | None = None, code: int = 4401, reason: str = "revoked"
++        self,
++        user_id: str,
++        family_id: str | None = None,
++        code: int = 4401,
++        reason: str = "revoked",
+     ) -> int:
+-        # Baseline flaw: does not kick active WebSocket sessions on logout or replay.
+-        return 0
++        kicked = 0
++        for room_conns in list(self._rooms.values()):
++            for conn in list(room_conns):
++                if conn.user_id == user_id and (
++                    family_id is None or conn.family_id == family_id
++                ):
++                    await self._close_and_drop(conn, code=code, reason=reason)
++                    kicked += 1
++        return kicked
